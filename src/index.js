@@ -129,39 +129,16 @@ const port = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
   const path = (req.url || "/").split("?")[0];
   if (path === "/" || path === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        service: "bakelite-guard",
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-        missingEnv,
-        cryptoPay: cryptoPayStatus,
-        watchedInvoicesCount: watchedInvoices.size,
-        activatedInvoicesCount: activatedInvoices.size,
-        lastBotError,
-      })
-    );
+    // Public health checks must never expose user IDs, secrets, payment state or logs.
+    const ready = missingEnv.length === 0;
+    res.writeHead(ready ? 200 : 503, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify({ ok: ready, service: "bakelite-guard", uptimeSec: Math.floor((Date.now() - startedAt) / 1000) }));
     return;
   }
-  if (path === "/debug") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(
-      JSON.stringify({
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-        missingEnv,
-        cryptoPay: cryptoPayStatus,
-        watchedInvoices: Array.from(watchedInvoices.entries()).map(([id, m]) => ({
-          id,
-          userId: m.userId,
-          planKey: m.planKey,
-          ageSec: Math.floor((Date.now() - m.createdAt) / 1000),
-        })),
-        logs: debugLogs.slice(-40),
-      })
-    );
-    return;
-  }
+  // Detailed diagnostics are available only inside Telegram to configured admins.
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Not found");
 });
@@ -178,8 +155,6 @@ const supabase =
       })
     : null;
 
-const memoryFreeUsed = new Set();
-const activatedInvoices = new Set();
 const watchedInvoices = new Map();
 const userMode = new Map();
 
@@ -277,87 +252,60 @@ async function getSubscription(telegramId) {
   return data?.[0] || null;
 }
 
-async function isInvoiceAlreadyActivated(invoiceId) {
-  const safeId = assertPositiveIntId(invoiceId, "invoice_id");
-  const key = String(safeId);
-  if (activatedInvoices.has(key)) return true;
-  if (!supabase) return false;
-
-  const { data, error } = await supabase
-    .from("payment_invoices")
-    .select("invoice_id")
-    .eq("invoice_id", safeId)
-    .maybeSingle();
-
-  if (error) return false;
-  if (data) {
-    activatedInvoices.add(key);
-    return true;
-  }
-  return false;
-}
-
-async function markInvoiceActivated(invoiceId, telegramId, planKey, amountUsdt) {
-  const safeId = assertPositiveIntId(invoiceId, "invoice_id");
-  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
-  const safePlan = assertValidPlanKey(planKey);
-  const safeAmount = sanitizeIdentifier(amountUsdt, 16);
-
-  activatedInvoices.add(String(safeId));
-  if (!supabase) return;
-
-  const { error } = await supabase.from("payment_invoices").upsert(
-    {
-      invoice_id: safeId,
-      telegram_id: safeUserId,
-      plan_key: safePlan,
-      amount_usdt: safeAmount,
-      status: "paid",
-      paid_at: new Date().toISOString(),
-    },
-    { onConflict: "invoice_id" }
-  );
-  if (error && !error.message.includes("payment_invoices")) {
-    pushDebug("supabase", "warn", `payment_invoices upsert: ${error.message}`);
-  }
-}
-
 async function grantSubscriptionOnce(invoiceId, telegramId, planKey) {
   const safeId = assertPositiveIntId(invoiceId, "invoice_id");
   const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
   const safePlan = assertValidPlanKey(planKey);
-  const plan = PLANS[safePlan];
-
-  const already = await isInvoiceAlreadyActivated(safeId);
-  if (already) {
-    const current = await getSubscription(safeUserId);
-    return { already: true, expiresAt: current?.expires_at || null, plan };
-  }
-
   if (!supabase) throw new Error("Supabase not configured");
-  const current = await getSubscription(safeUserId);
-  const baseMs = current ? new Date(current.expires_at).getTime() : Date.now();
-  const expiresAt = new Date(baseMs + plan.days * 24 * 60 * 60 * 1000).toISOString();
 
-  const { error } = await supabase
-    .from("subscriptions")
-    .insert({ telegram_id: safeUserId, expires_at: expiresAt });
+  // One database transaction claims the invoice and extends the subscription.
+  const { data, error } = await supabase.rpc("grant_subscription_once", {
+    p_invoice_id: safeId,
+    p_telegram_id: safeUserId,
+    p_plan_key: safePlan,
+    p_days: PLANS[safePlan].days,
+    p_amount_usdt: PLANS[safePlan].usdt,
+  });
   if (error) throw error;
-
-  await markInvoiceActivated(safeId, safeUserId, safePlan, plan.usdt);
+  const result = Array.isArray(data) ? data[0] : data;
+  if (!result || !result.expires_at) throw new Error("Subscription activation returned an invalid result");
   watchedInvoices.delete(safeId);
   pushDebug("pay", "info", `Granted ${safePlan} to ${safeUserId} (inv=${safeId})`);
-  return { already: false, expiresAt, plan };
+  return {
+    already: result.already === true,
+    expiresAt: result.expires_at,
+    plan: PLANS[safePlan],
+  };
 }
 
 async function getFreeUsedCount(telegramId) {
   const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
-  return memoryFreeUsed.has(safeUserId) ? FREE_LIMIT_PER_USER : 0;
+  if (!supabase) throw new Error("Supabase is not configured");
+  const { data, error } = await supabase
+    .from("user_usage")
+    .select("free_used")
+    .eq("telegram_id", safeUserId)
+    .maybeSingle();
+  if (error) throw error;
+  return Number(data?.free_used || 0);
 }
 
+// Atomic quota reservation prevents parallel requests and survives Render restarts.
 async function consumeFreeQuota(telegramId) {
   const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
-  memoryFreeUsed.add(safeUserId);
+  if (!supabase) throw new Error("Supabase is not configured");
+  const { data, error } = await supabase.rpc("consume_free_quota", {
+    p_telegram_id: safeUserId,
+    p_limit: FREE_LIMIT_PER_USER,
+  });
+  if (error) throw error;
+  return data === true;
+}
+
+async function refundFreeQuota(telegramId) {
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
+  const { error } = await supabase.rpc("refund_free_quota", { p_telegram_id: safeUserId });
+  if (error) pushDebug("supabase", "error", `quota refund failed: ${error.message}`);
 }
 
 // 5. Forensics
@@ -449,8 +397,8 @@ async function runEla(buf) {
   const meanDelta = pixels ? (sumDiff / pixels).toFixed(2) : "0.00";
   const verdict =
     Number(meanDelta) > 8.5 || maxDiff > 230
-      ? "Высокий контраст сжатия — возможен монтаж или локальная ретушь"
-      : "Равномерный шум — явных следов склейки не выявлено";
+      ? "Обнаружены неоднородности сжатия. Это может быть связано с редактированием, повторным сохранением или особенностями изображения."
+      : "Выраженных неоднородностей сжатия не обнаружено. Это не доказывает подлинность изображения.";
 
   const outBuf = await sharp(diff, {
     raw: { width: info.width, height: info.height, channels: info.channels },
@@ -461,6 +409,7 @@ async function runEla(buf) {
 
   const caption =
     "🔬 <b>ELA-анализ (Error Level Analysis)</b>\n" +
+    "<i>Эвристический индикатор, не доказательство монтажа или подлинности.</i>\n" +
     "━━━━━━━━━━━━━━━━━━\n" +
     `• <b>Размер:</b> ${meta.width || info.width}×${meta.height || info.height}\n` +
     `• <b>Средний сдвиг:</b> <code>${meanDelta}</code>\n` +
@@ -625,7 +574,7 @@ async function safeEditOrReply(ctx, text, extra) {
 let bot = null;
 let invoiceWatcher = null;
 
-if (ENV.BOT_TOKEN) {
+if (ENV.BOT_TOKEN && !missingEnv.length) {
   bot = new Bot(ENV.BOT_TOKEN);
 
   bot.command("start", async (ctx) => {
@@ -636,7 +585,7 @@ if (ENV.BOT_TOKEN) {
   });
 
   bot.command("diag", async (ctx) => {
-    if (ENV.ADMIN_IDS.length && !isAdmin(ctx.from.id)) {
+    if (!ENV.ADMIN_IDS.length || !isAdmin(ctx.from.id)) {
       await ctx.reply("⛔ Нет доступа к диагностике.", { reply_markup: buildBackToMenuKeyboard() });
       return;
     }
@@ -765,7 +714,7 @@ if (ENV.BOT_TOKEN) {
       );
     } catch (err) {
       pushDebug("cryptopay", "error", `createInvoice failed: ${err.message}`);
-      await ctx.reply(`⚠️ Ошибка создания счёта: <code>${esc(err.message)}</code>`, {
+      await ctx.reply("⚠️ Не удалось создать счёт. Попробуй ещё раз позже.", {
         parse_mode: "HTML",
         reply_markup: new InlineKeyboard()
           .text("⬅️ К тарифам", "shop:menu")
@@ -782,18 +731,19 @@ if (ENV.BOT_TOKEN) {
     await ctx.answerCallbackQuery();
 
     try {
-      if (await isInvoiceAlreadyActivated(invoiceId)) {
-        const sub = await getSubscription(userId);
-        await ctx.reply(
-          "✅ Этот счёт уже был активирован ранее.\n" +
-            (sub ? `Подписка активна до <code>${new Date(sub.expires_at).toLocaleString("ru-RU")}</code>` : ""),
-          { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
-        );
-        return;
-      }
-
       const res = await cryptoPayRequest("getInvoices", { invoice_ids: String(invoiceId) });
       const inv = res?.items?.[0];
+      if (!inv) throw new Error("Счёт не найден");
+      const payload = String(inv.payload || "");
+      const payloadParts = payload.split(":");
+      const invoiceOwner = Number(payloadParts[0]);
+      const invoicePlan = payloadParts[1];
+      if (invoiceOwner !== userId || invoicePlan !== planKey) {
+        throw new Error("Этот счёт не принадлежит вашему аккаунту или тарифу");
+      }
+      if (String(inv.asset || "").toUpperCase() !== "USDT" || String(inv.amount) !== String(PLANS[planKey].usdt)) {
+        throw new Error("Параметры счёта не совпадают с тарифом");
+      }
 
       if (inv?.status === "paid") {
         const { already, expiresAt, plan } = await grantSubscriptionOnce(invoiceId, userId, planKey);
@@ -811,8 +761,7 @@ if (ENV.BOT_TOKEN) {
       }
     } catch (err) {
       pushDebug("cryptopay", "error", `check failed: ${err.message}`);
-      await ctx.reply(`⚠️ Ошибка проверки счёта: <code>${esc(err.message)}</code>`, {
-        parse_mode: "HTML",
+      await ctx.reply("⚠️ Не удалось проверить оплату. Попробуй ещё раз позже или обратись в поддержку.", {
         reply_markup: buildBackToMenuKeyboard(),
       });
     }
@@ -873,13 +822,9 @@ if (ENV.BOT_TOKEN) {
   async function authorizeRequest(ctx) {
     const userId = assertPositiveIntId(ctx.from.id, "user_id");
     const sub = await getSubscription(userId);
-    if (sub) return { allowed: true, tier: "sub" };
-
-    const freeUsed = await getFreeUsedCount(userId);
-    if (freeUsed < FREE_LIMIT_PER_USER) {
-      return { allowed: true, tier: "free" };
-    }
-    return { allowed: false, tier: "none" };
+    if (sub) return { allowed: true, tier: "sub", reserved: false };
+    const reserved = await consumeFreeQuota(userId);
+    return { allowed: reserved, tier: reserved ? "free" : "none", reserved };
   }
 
   async function handleIncomingFile(ctx, fileId, filename = "", fileSize = 0) {
@@ -910,6 +855,7 @@ if (ENV.BOT_TOKEN) {
     const statusMsg = await ctx.reply(`⏳ Анализирую файл в режиме <b>${esc(mode.toUpperCase())}</b>...`, {
       parse_mode: "HTML",
     });
+    let analysisSucceeded = false;
 
     try {
       const buf = await downloadTelegramFile(ctx, fileId);
@@ -936,8 +882,8 @@ if (ENV.BOT_TOKEN) {
         });
       }
 
+      analysisSucceeded = true;
       if (auth.tier === "free") {
-        await consumeFreeQuota(ctx.from.id);
         await ctx.reply("ℹ️ Использован твой <b>1 бесплатный запрос</b>. Для безлимита открой тарифы.", {
           parse_mode: "HTML",
           reply_markup: new InlineKeyboard()
@@ -948,11 +894,11 @@ if (ENV.BOT_TOKEN) {
       }
     } catch (err) {
       pushDebug("analysis", "error", `${mode}: ${err.message}`);
-      await ctx.reply(`⚠️ Ошибка анализа: <code>${esc(err.message || err)}</code>`, {
-        parse_mode: "HTML",
+      await ctx.reply("⚠️ Не удалось обработать файл. Проверь формат и попробуй отправить его ещё раз.", {
         reply_markup: buildBackToMenuKeyboard(),
       });
     } finally {
+      if (!analysisSucceeded && auth.tier === "free") await refundFreeQuota(ctx.from.id);
       await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     }
   }
@@ -972,7 +918,7 @@ if (ENV.BOT_TOKEN) {
     pushDebug("bot", "error", lastBotError);
   });
 
-  verifyCryptoPayOnStartup();
+  verifyCryptoPayOnStartup().catch((err) => pushDebug("cryptopay", "error", `Startup verification: ${err.message}`));
 
   bot
     .start({
