@@ -24,16 +24,47 @@ function cleanEnv(name, fallback = "") {
     .replace(/^Bearer\s+/i, "");
 }
 
+function normalizeCryptoPayUrl(rawUrl) {
+  const cleaned = String(rawUrl || "")
+    .trim()
+    .replace(/^["'<(]+|["'>)\]]+$/g, "")
+    .replace(/\/+$/, "");
+
+  const fallback = "https://pay.crypt.bot/api";
+  const candidate = cleaned || fallback;
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid CRYPTOPAY_API_URL: "${cleaned}"`);
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported CRYPTOPAY_API_URL protocol: ${parsed.protocol}`);
+  }
+
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${pathname || "/api"}`;
+}
+
 const ENV = {
   BOT_TOKEN: cleanEnv("BOT_TOKEN"),
   CRYPTOPAY_TOKEN: cleanEnv("CRYPTOPAY_TOKEN"),
-  CRYPTOPAY_API_URL: cleanEnv("CRYPTOPAY_API_URL", "https://pay.crypt.bot/api").replace(/\/+$/, ""),
+  CRYPTOPAY_API_URL: (() => {
+    try {
+      return normalizeCryptoPayUrl(cleanEnv("CRYPTOPAY_API_URL", "https://pay.crypt.bot/api"));
+    } catch (e) {
+      console.error(`[env] ${e.message}`);
+      return "https://pay.crypt.bot/api";
+    }
+  })(),
   SUPABASE_URL: cleanEnv("SUPABASE_URL"),
   SUPABASE_SERVICE_KEY: cleanEnv("SUPABASE_SERVICE_KEY"),
   ADMIN_IDS: cleanEnv("ADMIN_IDS")
     .split(",")
     .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0),
+    .filter((n) => Number.isSafeInteger(n) && n > 0),
 };
 
 const missingEnv = REQUIRED_ENV.filter((k) => !ENV[k]);
@@ -51,6 +82,29 @@ const PLANS = {
   "30d": { label: "30 дней", days: 30, usdt: "3.00" },
   "90d": { label: "90 дней", days: 90, usdt: "7.00" },
 };
+
+// Базовая защита от SQLi / некорректных параметров на границе входа
+function assertPositiveIntId(value, fieldName = "id") {
+  const num = typeof value === "number" ? value : Number(String(value ?? "").trim());
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(`Invalid ${fieldName}`);
+  }
+  return num;
+}
+
+function assertValidPlanKey(planKey) {
+  if (typeof planKey !== "string" || !Object.prototype.hasOwnProperty.call(PLANS, planKey)) {
+    throw new Error("Invalid plan key");
+  }
+  return planKey;
+}
+
+function sanitizeIdentifier(value, maxLen = 64) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001F\u007F;'"\\`]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
 
 // Debug ring buffer (last 80 events, redacted)
 const debugLogs = [];
@@ -75,7 +129,8 @@ function pushDebug(scope, level, msg, meta = null) {
 }
 
 function isAdmin(userId) {
-  return ENV.ADMIN_IDS.includes(Number(userId));
+  const safeId = Number(userId);
+  return Number.isSafeInteger(safeId) && ENV.ADMIN_IDS.includes(safeId);
 }
 
 // 1. Render Free Web Service HTTP server
@@ -144,8 +199,15 @@ async function cryptoPayRequest(method, params = {}) {
     throw new Error("CRYPTOPAY_TOKEN is empty");
   }
 
-  const url = `${ENV.CRYPTOPAY_API_URL}/${method}`;
-  const res = await fetch(url, {
+  const safeMethod = String(method || "").replace(/[^a-zA-Z]/g, "");
+  if (!safeMethod) {
+    throw new Error("Invalid CryptoPay method");
+  }
+
+  const baseUrl = normalizeCryptoPayUrl(ENV.CRYPTOPAY_API_URL);
+  const endpoint = new URL(`${baseUrl}/${safeMethod}`).toString();
+
+  const res = await fetch(endpoint, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -160,13 +222,13 @@ async function cryptoPayRequest(method, params = {}) {
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new Error(`CryptoPay ${method} non-JSON (${res.status}): ${rawText.slice(0, 180)}`);
+    throw new Error(`CryptoPay ${safeMethod} non-JSON (${res.status}): ${rawText.slice(0, 180)}`);
   }
 
   if (!res.ok || !data?.ok) {
     const code = data?.error?.code || res.status;
     const name = data?.error?.name || "HTTP_ERROR";
-    throw new Error(`CryptoPay ${method} [${code} ${name}]`);
+    throw new Error(`CryptoPay ${safeMethod} [${code} ${name}]`);
   }
 
   return data.result;
@@ -207,11 +269,13 @@ async function verifyCryptoPayOnStartup() {
 
 // 4. Subscriptions & idempotent activation
 async function getSubscription(telegramId) {
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
   if (!supabase) return null;
+
   const { data, error } = await supabase
     .from("subscriptions")
     .select("expires_at")
-    .eq("telegram_id", telegramId)
+    .eq("telegram_id", safeUserId)
     .gt("expires_at", new Date().toISOString())
     .order("expires_at", { ascending: false })
     .limit(1);
@@ -224,14 +288,15 @@ async function getSubscription(telegramId) {
 }
 
 async function isInvoiceAlreadyActivated(invoiceId) {
-  const key = String(invoiceId);
+  const safeId = assertPositiveIntId(invoiceId, "invoice_id");
+  const key = String(safeId);
   if (activatedInvoices.has(key)) return true;
   if (!supabase) return false;
 
   const { data, error } = await supabase
     .from("payment_invoices")
     .select("invoice_id")
-    .eq("invoice_id", Number(invoiceId))
+    .eq("invoice_id", safeId)
     .maybeSingle();
 
   if (error) return false;
@@ -243,16 +308,20 @@ async function isInvoiceAlreadyActivated(invoiceId) {
 }
 
 async function markInvoiceActivated(invoiceId, telegramId, planKey, amountUsdt) {
-  const key = String(invoiceId);
-  activatedInvoices.add(key);
+  const safeId = assertPositiveIntId(invoiceId, "invoice_id");
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
+  const safePlan = assertValidPlanKey(planKey);
+  const safeAmount = sanitizeIdentifier(amountUsdt, 16);
+
+  activatedInvoices.add(String(safeId));
   if (!supabase) return;
 
   const { error } = await supabase.from("payment_invoices").upsert(
     {
-      invoice_id: Number(invoiceId),
-      telegram_id: telegramId,
-      plan_key: planKey,
-      amount_usdt: amountUsdt,
+      invoice_id: safeId,
+      telegram_id: safeUserId,
+      plan_key: safePlan,
+      amount_usdt: safeAmount,
       status: "paid",
       paid_at: new Date().toISOString(),
     },
@@ -264,35 +333,41 @@ async function markInvoiceActivated(invoiceId, telegramId, planKey, amountUsdt) 
 }
 
 async function grantSubscriptionOnce(invoiceId, telegramId, planKey) {
-  const plan = PLANS[planKey] || PLANS["30d"];
-  const already = await isInvoiceAlreadyActivated(invoiceId);
+  const safeId = assertPositiveIntId(invoiceId, "invoice_id");
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
+  const safePlan = assertValidPlanKey(planKey);
+  const plan = PLANS[safePlan];
+
+  const already = await isInvoiceAlreadyActivated(safeId);
   if (already) {
-    const current = await getSubscription(telegramId);
+    const current = await getSubscription(safeUserId);
     return { already: true, expiresAt: current?.expires_at || null, plan };
   }
 
   if (!supabase) throw new Error("Supabase not configured");
-  const current = await getSubscription(telegramId);
+  const current = await getSubscription(safeUserId);
   const baseMs = current ? new Date(current.expires_at).getTime() : Date.now();
   const expiresAt = new Date(baseMs + plan.days * 24 * 60 * 60 * 1000).toISOString();
 
   const { error } = await supabase
     .from("subscriptions")
-    .insert({ telegram_id: telegramId, expires_at: expiresAt });
+    .insert({ telegram_id: safeUserId, expires_at: expiresAt });
   if (error) throw error;
 
-  await markInvoiceActivated(invoiceId, telegramId, planKey, plan.usdt);
-  watchedInvoices.delete(Number(invoiceId));
-  pushDebug("pay", "info", `Granted ${planKey} to ${telegramId} (inv=${invoiceId})`);
+  await markInvoiceActivated(safeId, safeUserId, safePlan, plan.usdt);
+  watchedInvoices.delete(safeId);
+  pushDebug("pay", "info", `Granted ${safePlan} to ${safeUserId} (inv=${safeId})`);
   return { already: false, expiresAt, plan };
 }
 
 async function getFreeUsedCount(telegramId) {
-  return memoryFreeUsed.has(telegramId) ? FREE_LIMIT_PER_USER : 0;
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
+  return memoryFreeUsed.has(safeUserId) ? FREE_LIMIT_PER_USER : 0;
 }
 
 async function consumeFreeQuota(telegramId) {
-  memoryFreeUsed.add(telegramId);
+  const safeUserId = assertPositiveIntId(telegramId, "telegram_id");
+  memoryFreeUsed.add(safeUserId);
 }
 
 // 5. Forensics / Analysis modules
@@ -430,7 +505,7 @@ async function runQr(buf) {
 }
 
 async function runDocMeta(buf, filename = "") {
-  const lower = filename.toLowerCase();
+  const lower = sanitizeIdentifier(filename, 120).toLowerCase();
 
   if (lower.endsWith(".pdf")) {
     const parsed = await pdfParse(buf);
@@ -527,7 +602,7 @@ function buildGuideKeyboard() {
 }
 
 async function renderStartMessage(ctx) {
-  const userId = ctx.from.id;
+  const userId = assertPositiveIntId(ctx.from.id, "user_id");
   const sub = await getSubscription(userId);
   const freeUsed = await getFreeUsedCount(userId);
   const freeLeft = Math.max(0, FREE_LIMIT_PER_USER - freeUsed);
@@ -636,6 +711,10 @@ if (ENV.BOT_TOKEN) {
 
   bot.callbackQuery(/^mode:(.+)$/, async (ctx) => {
     const mode = ctx.match[1];
+    if (!["exif", "ela", "qr", "docmeta"].includes(mode)) {
+      await ctx.answerCallbackQuery({ text: "Неизвестный режим" });
+      return;
+    }
     userMode.set(ctx.from.id, mode);
     await ctx.answerCallbackQuery({ text: `Режим: ${mode.toUpperCase()}` });
 
@@ -653,8 +732,9 @@ if (ENV.BOT_TOKEN) {
   });
 
   bot.callbackQuery(/^buy:(7d|30d|90d)$/, async (ctx) => {
-    const planKey = ctx.match[1];
+    const planKey = assertValidPlanKey(ctx.match[1]);
     const plan = PLANS[planKey];
+    const userId = assertPositiveIntId(ctx.from.id, "user_id");
     await ctx.answerCallbackQuery();
 
     try {
@@ -662,15 +742,16 @@ if (ENV.BOT_TOKEN) {
         asset: "USDT",
         amount: plan.usdt,
         description: `BAKELITE GUARD — ${plan.label}`,
-        payload: `${ctx.from.id}:${planKey}:${Date.now()}`,
+        payload: `${userId}:${planKey}:${Date.now()}`,
         expires_in: 3600,
       });
 
       const payUrl = invoice.bot_invoice_url || invoice.pay_url;
       if (!payUrl) throw new Error("CryptoPay returned no payment URL");
 
-      watchedInvoices.set(Number(invoice.invoice_id), {
-        userId: ctx.from.id,
+      const safeInvoiceId = assertPositiveIntId(invoice.invoice_id, "invoice_id");
+      watchedInvoices.set(safeInvoiceId, {
+        userId,
         planKey,
         createdAt: Date.now(),
         chatId: ctx.chat.id,
@@ -679,7 +760,7 @@ if (ENV.BOT_TOKEN) {
       const kb = new InlineKeyboard()
         .url("💳 Оплатить в CryptoBot", payUrl)
         .row()
-        .text("✅ Проверить оплату", `check:${invoice.invoice_id}:${planKey}`)
+        .text("✅ Проверить оплату", `check:${safeInvoiceId}:${planKey}`)
         .row()
         .text("⬅️ К тарифам", "shop:menu")
         .text("🏠 В меню", "nav:main");
@@ -689,7 +770,7 @@ if (ENV.BOT_TOKEN) {
           "━━━━━━━━━━━━━━━━━━\n" +
           `• <b>Тариф:</b> ${plan.label}\n` +
           `• <b>Сумма:</b> <code>${plan.usdt} USDT</code>\n` +
-          `• <b>ID счёта:</b> <code>${invoice.invoice_id}</code>`,
+          `• <b>ID счёта:</b> <code>${safeInvoiceId}</code>`,
         { parse_mode: "HTML", reply_markup: kb }
       );
     } catch (err) {
@@ -705,13 +786,14 @@ if (ENV.BOT_TOKEN) {
   });
 
   bot.callbackQuery(/^check:(\d+):(7d|30d|90d)$/, async (ctx) => {
-    const invoiceId = Number(ctx.match[1]);
-    const planKey = ctx.match[2];
+    const invoiceId = assertPositiveIntId(ctx.match[1], "invoice_id");
+    const planKey = assertValidPlanKey(ctx.match[2]);
+    const userId = assertPositiveIntId(ctx.from.id, "user_id");
     await ctx.answerCallbackQuery();
 
     try {
       if (await isInvoiceAlreadyActivated(invoiceId)) {
-        const sub = await getSubscription(ctx.from.id);
+        const sub = await getSubscription(userId);
         await ctx.reply(
           "✅ Этот счёт уже был активирован ранее.\n" +
             (sub ? `Подписка активна до <code>${new Date(sub.expires_at).toLocaleString("ru-RU")}</code>` : ""),
@@ -724,7 +806,7 @@ if (ENV.BOT_TOKEN) {
       const inv = res?.items?.[0];
 
       if (inv?.status === "paid") {
-        const { already, expiresAt, plan } = await grantSubscriptionOnce(invoiceId, ctx.from.id, planKey);
+        const { already, expiresAt, plan } = await grantSubscriptionOnce(invoiceId, userId, planKey);
         await ctx.reply(
           (already ? "✅ <b>Подписка уже учтена</b>\n" : "🎉 <b>Подписка активирована</b>\n") +
             `• <b>Тариф:</b> ${plan.label}\n` +
@@ -756,7 +838,7 @@ if (ENV.BOT_TOKEN) {
       if (now - meta.createdAt > INVOICE_TTL_MS) {
         watchedInvoices.delete(id);
       } else {
-        activeIds.push(id);
+        activeIds.push(assertPositiveIntId(id, "invoice_id"));
       }
     }
     if (!activeIds.length) return;
@@ -764,7 +846,7 @@ if (ENV.BOT_TOKEN) {
     try {
       const res = await cryptoPayRequest("getInvoices", { invoice_ids: activeIds.join(",") });
       for (const inv of res?.items || []) {
-        const id = Number(inv.invoice_id);
+        const id = assertPositiveIntId(inv.invoice_id, "invoice_id");
         const meta = watchedInvoices.get(id);
         if (!meta) continue;
 
@@ -800,7 +882,7 @@ if (ENV.BOT_TOKEN) {
   }
 
   async function authorizeRequest(ctx) {
-    const userId = ctx.from.id;
+    const userId = assertPositiveIntId(ctx.from.id, "user_id");
     const sub = await getSubscription(userId);
     if (sub) return { allowed: true, tier: "sub" };
 
