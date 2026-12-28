@@ -686,10 +686,10 @@ if (ENV.BOT_TOKEN && !missingEnv.length) {
     const plan = PLANS[planKey];
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      `💎 <b>Тариф: ${plan.label}</b>\\n` +
-      "━━━━━━━━━━━━━━━━━━\\n" +
-      `Выбери способ оплаты:\\n` +
-      `• CryptoBot: <b>${plan.usdt} USDT</b>\\n` +
+      `💎 <b>Тариф: ${plan.label}</b>\n` +
+      "━━━━━━━━━━━━━━━━━━\n" +
+      `Выбери способ оплаты:\n` +
+      `• CryptoBot: <b>${plan.usdt} USDT</b>\n` +
       `• Telegram Stars: <b>${plan.stars} ⭐</b>`,
       { parse_mode: "HTML", reply_markup: buildPaymentMethodKeyboard(planKey) }
     );
@@ -713,7 +713,7 @@ if (ENV.BOT_TOKEN && !missingEnv.length) {
         [{ label: `Подписка на ${plan.label}`, amount: plan.stars }]
       );
     } catch (err) {
-      pushDebug("stars", "error", `Invoice creation failed: ${err.message}`);
+      pushDebug("stars", "error", `Invoice creation failed (code=${err.error_code ?? "n/a"}, method=${err.method ?? "sendInvoice"}): ${err.description ?? err.message ?? String(err)}`);
       await ctx.reply("⚠️ Не удалось создать счёт в Telegram Stars. Попробуй позже.", {
         reply_markup: buildBackToMenuKeyboard(),
       });
