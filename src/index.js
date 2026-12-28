@@ -30,6 +30,10 @@ const ENV = {
   CRYPTOPAY_API_URL: cleanEnv("CRYPTOPAY_API_URL", "https://pay.crypt.bot/api").replace(/\/+$/, ""),
   SUPABASE_URL: cleanEnv("SUPABASE_URL"),
   SUPABASE_SERVICE_KEY: cleanEnv("SUPABASE_SERVICE_KEY"),
+  ADMIN_IDS: cleanEnv("ADMIN_IDS")
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0),
 };
 
 const missingEnv = REQUIRED_ENV.filter((k) => !ENV[k]);
@@ -40,6 +44,7 @@ if (missingEnv.length) {
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const FREE_LIMIT_PER_USER = 1;
 const INVOICE_TTL_MS = 60 * 60 * 1000;
+const startedAt = Date.now();
 
 const PLANS = {
   "7d": { label: "7 дней", days: 7, usdt: "1.50" },
@@ -47,13 +52,68 @@ const PLANS = {
   "90d": { label: "90 дней", days: 90, usdt: "7.00" },
 };
 
+// Debug ring buffer (last 80 events, redacted)
+const debugLogs = [];
+let cryptoPayStatus = { ok: null, appId: null, name: null, lastError: null, checkedAt: null };
+let lastBotError = null;
+
+function pushDebug(scope, level, msg, meta = null) {
+  const entry = {
+    ts: new Date().toISOString(),
+    scope,
+    level,
+    msg: String(msg).slice(0, 300),
+    meta: meta ? JSON.stringify(meta).slice(0, 240) : null,
+  };
+  debugLogs.push(entry);
+  if (debugLogs.length > 80) debugLogs.shift();
+
+  const line = `[${scope}:${level}] ${entry.msg}${entry.meta ? ` ${entry.meta}` : ""}`;
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+}
+
+function isAdmin(userId) {
+  return ENV.ADMIN_IDS.includes(Number(userId));
+}
+
 // 1. Render Free Web Service HTTP server
 const port = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
   const path = (req.url || "/").split("?")[0];
   if (path === "/" || path === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, service: "bakelite-guard", missingEnv }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: "bakelite-guard",
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        missingEnv,
+        cryptoPay: cryptoPayStatus,
+        watchedInvoicesCount: watchedInvoices.size,
+        activatedInvoicesCount: activatedInvoices.size,
+        lastBotError,
+      })
+    );
+    return;
+  }
+  if (path === "/debug") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(
+      JSON.stringify({
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        missingEnv,
+        cryptoPay: cryptoPayStatus,
+        watchedInvoices: Array.from(watchedInvoices.entries()).map(([id, m]) => ({
+          id,
+          userId: m.userId,
+          planKey: m.planKey,
+          ageSec: Math.floor((Date.now() - m.createdAt) / 1000),
+        })),
+        logs: debugLogs.slice(-40),
+      })
+    );
     return;
   }
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -61,7 +121,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "0.0.0.0", () => {
-  console.log(`[http] Listening on 0.0.0.0:${port}`);
+  pushDebug("http", "info", `Listening on 0.0.0.0:${port}`);
 });
 
 // 2. Supabase
@@ -72,10 +132,11 @@ const supabase =
       })
     : null;
 
-// In-memory fallbacks & idempotency guards
+// In-memory state & idempotency guards
 const memoryFreeUsed = new Set();
-const activatedInvoices = new Set(); // `${invoiceId}`
+const activatedInvoices = new Set();
 const watchedInvoices = new Map(); // invoiceId -> { userId, planKey, createdAt, chatId }
+const userMode = new Map(); // telegramId -> 'exif' | 'ela' | 'qr' | 'docmeta'
 
 // 3. CryptoPay client
 async function cryptoPayRequest(method, params = {}) {
@@ -99,7 +160,7 @@ async function cryptoPayRequest(method, params = {}) {
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new Error(`CryptoPay ${method} non-JSON (${res.status}): ${rawText.slice(0, 200)}`);
+    throw new Error(`CryptoPay ${method} non-JSON (${res.status}): ${rawText.slice(0, 180)}`);
   }
 
   if (!res.ok || !data?.ok) {
@@ -112,12 +173,35 @@ async function cryptoPayRequest(method, params = {}) {
 }
 
 async function verifyCryptoPayOnStartup() {
-  if (!ENV.CRYPTOPAY_TOKEN) return;
+  if (!ENV.CRYPTOPAY_TOKEN) {
+    cryptoPayStatus = {
+      ok: false,
+      appId: null,
+      name: null,
+      lastError: "CRYPTOPAY_TOKEN is empty",
+      checkedAt: new Date().toISOString(),
+    };
+    return;
+  }
   try {
     const me = await cryptoPayRequest("getMe");
-    console.log(`[cryptopay] Connected app_id=${me.app_id} name="${me.name}" url=${ENV.CRYPTOPAY_API_URL}`);
+    cryptoPayStatus = {
+      ok: true,
+      appId: me.app_id,
+      name: me.name,
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+    pushDebug("cryptopay", "info", `Connected app_id=${me.app_id} name="${me.name}"`);
   } catch (err) {
-    console.error("[cryptopay] Startup check failed:", err.message);
+    cryptoPayStatus = {
+      ok: false,
+      appId: null,
+      name: null,
+      lastError: err.message,
+      checkedAt: new Date().toISOString(),
+    };
+    pushDebug("cryptopay", "error", `Startup check failed: ${err.message}`);
   }
 }
 
@@ -133,7 +217,7 @@ async function getSubscription(telegramId) {
     .limit(1);
 
   if (error) {
-    console.error("[supabase] sub check:", error.message);
+    pushDebug("supabase", "error", `sub check: ${error.message}`);
     return null;
   }
   return data?.[0] || null;
@@ -150,10 +234,7 @@ async function isInvoiceAlreadyActivated(invoiceId) {
     .eq("invoice_id", Number(invoiceId))
     .maybeSingle();
 
-  if (error) {
-    // Таблица payment_invoices опциональна — не валим логику, если её ещё нет
-    return false;
-  }
+  if (error) return false;
   if (data) {
     activatedInvoices.add(key);
     return true;
@@ -178,7 +259,7 @@ async function markInvoiceActivated(invoiceId, telegramId, planKey, amountUsdt) 
     { onConflict: "invoice_id" }
   );
   if (error && !error.message.includes("payment_invoices")) {
-    console.warn("[supabase] payment_invoices upsert:", error.message);
+    pushDebug("supabase", "warn", `payment_invoices upsert: ${error.message}`);
   }
 }
 
@@ -202,6 +283,7 @@ async function grantSubscriptionOnce(invoiceId, telegramId, planKey) {
 
   await markInvoiceActivated(invoiceId, telegramId, planKey, plan.usdt);
   watchedInvoices.delete(Number(invoiceId));
+  pushDebug("pay", "info", `Granted ${planKey} to ${telegramId} (inv=${invoiceId})`);
   return { already: false, expiresAt, plan };
 }
 
@@ -390,11 +472,29 @@ async function runDocMeta(buf, filename = "") {
   );
 }
 
-// 6. Bot & UI
-const userMode = new Map();
+// 6. Texts & Keyboards
+const GUIDE_TEXT =
+  "📖 <b>Гайд для новичков — BAKELITE GUARD</b>\n" +
+  "━━━━━━━━━━━━━━━━━━\n" +
+  "<b>1. Старт</b>\n" +
+  "• У каждого аккаунта есть <b>1 бесплатный запрос</b> на тест.\n" +
+  "• Выбери режим в меню и кинь фото или документ.\n\n" +
+  "<b>2. Режимы</b>\n" +
+  "• <b>🧬 EXIF</b> — камера, даты, GPS, софт.\n" +
+  "• <b>🔬 ELA</b> — карта сжатия JPEG/PNG (поиск монтажа).\n" +
+  "• <b>🔳 QR</b> — декод ссылок и текста без перехода вслепую.\n" +
+  "• <b>📄 Док-мета</b> — авторы и свойства PDF / DOCX / XLSX / PPTX.\n\n" +
+  "<b>3. Важно</b>\n" +
+  "• Для оригинала EXIF и документов слать нужно <b>Файлом</b>, не «Фото».\n" +
+  "• Лимит: <b>10 МБ</b> на файл.\n" +
+  "• Скриншоты из мессенджеров почти всегда без EXIF.\n\n" +
+  "<b>4. Оплата</b>\n" +
+  "• В <b>💎 Подписки и тарифы</b> выбираешь срок → платишь в CryptoBot → активация авто или по кнопке.";
 
 function buildMainMenu() {
   return new InlineKeyboard()
+    .text("📖 Гайд для новичков", "nav:guide")
+    .row()
     .text("🧬 EXIF", "mode:exif")
     .text("🔬 ELA", "mode:ela")
     .row()
@@ -402,6 +502,10 @@ function buildMainMenu() {
     .text("📄 Док-мета", "mode:docmeta")
     .row()
     .text("💎 Подписки и тарифы", "shop:menu");
+}
+
+function buildBackToMenuKeyboard() {
+  return new InlineKeyboard().text("⬅️ В главное меню", "nav:main");
 }
 
 function buildShopMenu() {
@@ -412,7 +516,14 @@ function buildShopMenu() {
     .row()
     .text("90 дней — 7.00 USDT", "buy:90d")
     .row()
-    .text("⬅️ Назад в меню", "nav:main");
+    .text("⬅️ В главное меню", "nav:main");
+}
+
+function buildGuideKeyboard() {
+  return new InlineKeyboard()
+    .text("💎 Подписки и тарифы", "shop:menu")
+    .row()
+    .text("⬅️ В главное меню", "nav:main");
 }
 
 async function renderStartMessage(ctx) {
@@ -433,10 +544,19 @@ async function renderStartMessage(ctx) {
     "• <b>ELA</b> — карта сжатия и следы монтажа\n" +
     "• <b>QR</b> — декод ссылок и payloads\n" +
     "• <b>Док-мета</b> — авторы и свойства PDF/Office\n\n" +
-    "Выбери режим или открой раздел подписок:"
+    "Начни с гайда, выбери режим или открой тарифы:"
   );
 }
 
+async function safeEditOrReply(ctx, text, extra) {
+  try {
+    await ctx.editMessageText(text, extra);
+  } catch {
+    await ctx.reply(text, extra);
+  }
+}
+
+// 7. Bot setup
 let bot = null;
 let invoiceWatcher = null;
 
@@ -450,11 +570,46 @@ if (ENV.BOT_TOKEN) {
     });
   });
 
+  bot.command("diag", async (ctx) => {
+    if (ENV.ADMIN_IDS.length && !isAdmin(ctx.from.id)) {
+      await ctx.reply("⛔ Нет доступа к диагностике.", { reply_markup: buildBackToMenuKeyboard() });
+      return;
+    }
+    const uptime = Math.floor((Date.now() - startedAt) / 1000);
+    const tail = debugLogs
+      .slice(-8)
+      .map((e) => `• [${e.scope}:${e.level}] ${esc(e.msg)}`)
+      .join("\n");
+
+    const text =
+      "🛠️ <b>Диагностика BAKELITE GUARD</b>\n" +
+      "━━━━━━━━━━━━━━━━━━\n" +
+      `• <b>Uptime:</b> <code>${uptime}s</code>\n` +
+      `• <b>Supabase:</b> <code>${supabase ? "ok" : "off"}</code>\n` +
+      `• <b>CryptoPay:</b> <code>${cryptoPayStatus.ok === null ? "pending" : cryptoPayStatus.ok ? `ok (#${cryptoPayStatus.appId})` : `err: ${cryptoPayStatus.lastError}`}</code>\n` +
+      `• <b>Missing ENV:</b> <code>${missingEnv.length ? missingEnv.join(",") : "none"}</code>\n` +
+      `• <b>Watched invoices:</b> <code>${watchedInvoices.size}</code>\n` +
+      (tail ? `\n<b>Последние логи:</b>\n${tail}` : "");
+
+    await ctx.reply(text.slice(0, 3900), {
+      parse_mode: "HTML",
+      reply_markup: buildBackToMenuKeyboard(),
+    });
+  });
+
   bot.callbackQuery("nav:main", async (ctx) => {
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText(await renderStartMessage(ctx), {
+    await safeEditOrReply(ctx, await renderStartMessage(ctx), {
       parse_mode: "HTML",
       reply_markup: buildMainMenu(),
+    });
+  });
+
+  bot.callbackQuery("nav:guide", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await safeEditOrReply(ctx, GUIDE_TEXT, {
+      parse_mode: "HTML",
+      reply_markup: buildGuideKeyboard(),
     });
   });
 
@@ -473,7 +628,7 @@ if (ENV.BOT_TOKEN) {
       "• <b>Активация:</b> авто + по кнопке проверки\n\n" +
       "Выбери тариф:";
 
-    await ctx.editMessageText(text, {
+    await safeEditOrReply(ctx, text, {
       parse_mode: "HTML",
       reply_markup: buildShopMenu(),
     });
@@ -493,7 +648,7 @@ if (ENV.BOT_TOKEN) {
 
     await ctx.reply(
       `🎯 <b>Режим ${esc(mode.toUpperCase())} активирован</b>\n${hints[mode] || ""}`,
-      { parse_mode: "HTML", reply_markup: buildMainMenu() }
+      { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
     );
   });
 
@@ -512,9 +667,7 @@ if (ENV.BOT_TOKEN) {
       });
 
       const payUrl = invoice.bot_invoice_url || invoice.pay_url;
-      if (!payUrl) {
-        throw new Error("CryptoPay returned no payment URL");
-      }
+      if (!payUrl) throw new Error("CryptoPay returned no payment URL");
 
       watchedInvoices.set(Number(invoice.invoice_id), {
         userId: ctx.from.id,
@@ -528,7 +681,8 @@ if (ENV.BOT_TOKEN) {
         .row()
         .text("✅ Проверить оплату", `check:${invoice.invoice_id}:${planKey}`)
         .row()
-        .text("⬅️ К тарифам", "shop:menu");
+        .text("⬅️ К тарифам", "shop:menu")
+        .text("🏠 В меню", "nav:main");
 
       await ctx.reply(
         "🧾 <b>Счёт сформирован</b>\n" +
@@ -539,11 +693,14 @@ if (ENV.BOT_TOKEN) {
         { parse_mode: "HTML", reply_markup: kb }
       );
     } catch (err) {
-      console.error("[cryptopay:create]", err);
-      await ctx.reply(
-        `⚠️ Ошибка создания счёта: <code>${esc(err.message)}</code>`,
-        { parse_mode: "HTML", reply_markup: buildShopMenu() }
-      );
+      pushDebug("cryptopay", "error", `createInvoice failed: ${err.message}`);
+      await ctx.reply(`⚠️ Ошибка создания счёта: <code>${esc(err.message)}</code>`, {
+        parse_mode: "HTML",
+        reply_markup: new InlineKeyboard()
+          .text("⬅️ К тарифам", "shop:menu")
+          .row()
+          .text("🏠 В меню", "nav:main"),
+      });
     }
   });
 
@@ -558,7 +715,7 @@ if (ENV.BOT_TOKEN) {
         await ctx.reply(
           "✅ Этот счёт уже был активирован ранее.\n" +
             (sub ? `Подписка активна до <code>${new Date(sub.expires_at).toLocaleString("ru-RU")}</code>` : ""),
-          { parse_mode: "HTML", reply_markup: buildMainMenu() }
+          { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
         );
         return;
       }
@@ -572,18 +729,19 @@ if (ENV.BOT_TOKEN) {
           (already ? "✅ <b>Подписка уже учтена</b>\n" : "🎉 <b>Подписка активирована</b>\n") +
             `• <b>Тариф:</b> ${plan.label}\n` +
             (expiresAt ? `• <b>Действует до:</b> <code>${new Date(expiresAt).toLocaleString("ru-RU")}</code>` : ""),
-          { parse_mode: "HTML", reply_markup: buildMainMenu() }
+          { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
         );
       } else {
         await ctx.reply(
           `⏳ Статус счёта <code>${invoiceId}</code>: <b>${esc(inv?.status || "active")}</b>`,
-          { parse_mode: "HTML" }
+          { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
         );
       }
     } catch (err) {
-      console.error("[cryptopay:check]", err);
+      pushDebug("cryptopay", "error", `check failed: ${err.message}`);
       await ctx.reply(`⚠️ Ошибка проверки счёта: <code>${esc(err.message)}</code>`, {
         parse_mode: "HTML",
+        reply_markup: buildBackToMenuKeyboard(),
       });
     }
   });
@@ -619,7 +777,7 @@ if (ENV.BOT_TOKEN) {
                 "🎉 <b>Оплата подтверждена автоматически</b>\n" +
                   `• <b>Тариф:</b> ${plan.label}\n` +
                   (expiresAt ? `• <b>Действует до:</b> <code>${new Date(expiresAt).toLocaleString("ru-RU")}</code>` : ""),
-                { parse_mode: "HTML", reply_markup: buildMainMenu() }
+                { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
               )
               .catch(() => {});
           }
@@ -628,7 +786,7 @@ if (ENV.BOT_TOKEN) {
         }
       }
     } catch (err) {
-      console.warn("[cryptopay:watcher]", err.message);
+      pushDebug("cryptopay", "warn", `watcher: ${err.message}`);
     }
   }, 20_000);
   invoiceWatcher.unref();
@@ -655,7 +813,9 @@ if (ENV.BOT_TOKEN) {
 
   async function handleIncomingFile(ctx, fileId, filename = "", fileSize = 0) {
     if (fileSize && fileSize > MAX_FILE_BYTES) {
-      await ctx.reply("⚠️ Файл слишком большой (лимит 10 МБ для бесплатного инстанса).");
+      await ctx.reply("⚠️ Файл слишком большой (лимит 10 МБ для бесплатного инстанса).", {
+        reply_markup: buildBackToMenuKeyboard(),
+      });
       return;
     }
 
@@ -666,7 +826,10 @@ if (ENV.BOT_TOKEN) {
           "Оформи подписку в разделе тарифов, чтобы продолжить проверки.",
         {
           parse_mode: "HTML",
-          reply_markup: new InlineKeyboard().text("💎 Подписки и тарифы", "shop:menu"),
+          reply_markup: new InlineKeyboard()
+            .text("💎 Подписки и тарифы", "shop:menu")
+            .row()
+            .text("🏠 В меню", "nav:main"),
         }
       );
       return;
@@ -680,35 +843,43 @@ if (ENV.BOT_TOKEN) {
     try {
       const buf = await downloadTelegramFile(ctx, fileId);
       if (buf.length > MAX_FILE_BYTES) {
-        await ctx.reply("⚠️ Файл превышает 10 МБ.");
+        await ctx.reply("⚠️ Файл превышает 10 МБ.", { reply_markup: buildBackToMenuKeyboard() });
         return;
       }
 
       if (mode === "exif") {
-        await ctx.reply(await runExif(buf), { parse_mode: "HTML" });
+        await ctx.reply(await runExif(buf), { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() });
       } else if (mode === "qr") {
-        await ctx.reply(await runQr(buf), { parse_mode: "HTML" });
+        await ctx.reply(await runQr(buf), { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() });
       } else if (mode === "ela") {
         const { outBuf, caption } = await runEla(buf);
         await ctx.replyWithPhoto(new InputFile(outBuf, "ela-map.png"), {
           caption,
           parse_mode: "HTML",
+          reply_markup: buildBackToMenuKeyboard(),
         });
       } else if (mode === "docmeta") {
-        await ctx.reply(await runDocMeta(buf, filename), { parse_mode: "HTML" });
+        await ctx.reply(await runDocMeta(buf, filename), {
+          parse_mode: "HTML",
+          reply_markup: buildBackToMenuKeyboard(),
+        });
       }
 
       if (auth.tier === "free") {
         await consumeFreeQuota(ctx.from.id);
         await ctx.reply("ℹ️ Использован твой <b>1 бесплатный запрос</b>. Для безлимита открой тарифы.", {
           parse_mode: "HTML",
-          reply_markup: new InlineKeyboard().text("💎 Подписки и тарифы", "shop:menu"),
+          reply_markup: new InlineKeyboard()
+            .text("💎 Подписки и тарифы", "shop:menu")
+            .row()
+            .text("🏠 В меню", "nav:main"),
         });
       }
     } catch (err) {
-      console.error("[analysis]", err);
+      pushDebug("analysis", "error", `${mode}: ${err.message}`);
       await ctx.reply(`⚠️ Ошибка анализа: <code>${esc(err.message || err)}</code>`, {
         parse_mode: "HTML",
+        reply_markup: buildBackToMenuKeyboard(),
       });
     } finally {
       await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
@@ -726,7 +897,8 @@ if (ENV.BOT_TOKEN) {
   });
 
   bot.catch((err) => {
-    console.error("[bot] Error:", err.error || err);
+    lastBotError = err.error?.message || String(err.error || err);
+    pushDebug("bot", "error", lastBotError);
   });
 
   verifyCryptoPayOnStartup();
@@ -734,18 +906,21 @@ if (ENV.BOT_TOKEN) {
   bot
     .start({
       dropPendingUpdates: false,
-      onStart: (info) => console.log(`[bot] Started as @${info.username}`),
+      onStart: (info) => pushDebug("bot", "info", `Started as @${info.username}`),
     })
-    .catch((err) => console.error("[bot] Polling error:", err));
+    .catch((err) => {
+      lastBotError = err.message || String(err);
+      pushDebug("bot", "error", `Polling error: ${lastBotError}`);
+    });
 }
 
 async function shutdown(signal) {
-  console.log(`[app] ${signal} received`);
+  pushDebug("app", "info", `${signal} received`);
   if (invoiceWatcher) clearInterval(invoiceWatcher);
   try {
     if (bot) await bot.stop();
   } catch (e) {
-    console.error("[app] bot.stop error:", e);
+    pushDebug("app", "error", `bot.stop error: ${e.message}`);
   }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 5000).unref();
