@@ -71,9 +71,9 @@ const INVOICE_TTL_MS = 60 * 60 * 1000;
 const startedAt = Date.now();
 
 const PLANS = {
-  "7d": { label: "7 дней", days: 7, usdt: "1.50" },
-  "30d": { label: "30 дней", days: 30, usdt: "3.00" },
-  "90d": { label: "90 дней", days: 90, usdt: "7.00" },
+  "7d": { label: "7 дней", days: 7, usdt: "1.50", stars: 100 },
+  "30d": { label: "30 дней", days: 30, usdt: "3.00", stars: 200 },
+  "90d": { label: "90 дней", days: 90, usdt: "7.00", stars: 450 },
 };
 
 function assertPositiveIntId(value, fieldName = "id") {
@@ -503,7 +503,7 @@ const GUIDE_TEXT =
   "• Лимит: <b>10 МБ</b> на файл.\n" +
   "• Скриншоты из мессенджеров почти всегда без EXIF.\n\n" +
   "<b>4. Оплата</b>\n" +
-  "• В <b>💎 Подписки и тарифы</b> выбираешь срок → платишь в CryptoBot → активация авто или по кнопке.";
+  "• Выбери срок подписки, затем способ оплаты: <b>CryptoBot (USDT)</b> или <b>Telegram Stars (⭐)</b>. Подписка активируется после подтверждения платежа.";
 
 function buildMainMenu() {
   return new InlineKeyboard()
@@ -524,13 +524,22 @@ function buildBackToMenuKeyboard() {
 
 function buildShopMenu() {
   return new InlineKeyboard()
-    .text("7 дней — 1.50 USDT", "buy:7d")
+    .text("7 дней — 1.50 USDT / ⭐ 100", "plan:7d")
     .row()
-    .text("30 дней — 3.00 USDT", "buy:30d")
+    .text("30 дней — 3.00 USDT / ⭐ 200", "plan:30d")
     .row()
-    .text("90 дней — 7.00 USDT", "buy:90d")
+    .text("90 дней — 7.00 USDT / ⭐ 450", "plan:90d")
     .row()
     .text("⬅️ В главное меню", "nav:main");
+}
+
+function buildPaymentMethodKeyboard(planKey) {
+  return new InlineKeyboard()
+    .text("💳 CryptoBot — USDT", `buy:${planKey}`)
+    .row()
+    .text("⭐ Telegram Stars", `stars:${planKey}`)
+    .row()
+    .text("⬅️ К тарифам", "shop:menu");
 }
 
 function buildGuideKeyboard() {
@@ -638,8 +647,8 @@ if (ENV.BOT_TOKEN && !missingEnv.length) {
       "💎 <b>Магазин подписок BAKELITE GUARD</b>\n" +
       "━━━━━━━━━━━━━━━━━━\n" +
       `• <b>Текущий статус:</b> ${statusText}\n` +
-      "• <b>Оплата:</b> CryptoBot (USDT)\n" +
-      "• <b>Активация:</b> авто + по кнопке проверки\n\n" +
+      "• <b>Оплата:</b> Telegram Stars (⭐) или CryptoBot (USDT)\n" +
+      "• <b>Активация:</b> автоматически после подтверждения платежа\n\n" +
       "Выбери тариф:";
 
     await safeEditOrReply(ctx, text, {
@@ -668,6 +677,109 @@ if (ENV.BOT_TOKEN && !missingEnv.length) {
       `🎯 <b>Режим ${esc(mode.toUpperCase())} активирован</b>\n${hints[mode] || ""}`,
       { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
     );
+  });
+
+  // Telegram Stars: invoices are paid inside Telegram; subscription is granted only
+  // from a verified successful_payment update, never from the invoice button itself.
+  bot.callbackQuery(/^plan:(7d|30d|90d)$/, async (ctx) => {
+    const planKey = assertValidPlanKey(ctx.match[1]);
+    const plan = PLANS[planKey];
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `💎 <b>Тариф: ${plan.label}</b>\\n` +
+      "━━━━━━━━━━━━━━━━━━\\n" +
+      `Выбери способ оплаты:\\n` +
+      `• CryptoBot: <b>${plan.usdt} USDT</b>\\n` +
+      `• Telegram Stars: <b>${plan.stars} ⭐</b>`,
+      { parse_mode: "HTML", reply_markup: buildPaymentMethodKeyboard(planKey) }
+    );
+  });
+
+  bot.callbackQuery(/^stars:(7d|30d|90d)$/, async (ctx) => {
+    const planKey = assertValidPlanKey(ctx.match[1]);
+    const plan = PLANS[planKey];
+    const userId = assertPositiveIntId(ctx.from.id, "user_id");
+    await ctx.answerCallbackQuery();
+
+    try {
+      const payload = `bgstars:${userId}:${planKey}:${Date.now()}`;
+      await ctx.api.sendInvoice(
+        ctx.chat.id,
+        `BAKELITE GUARD — ${plan.label}`,
+        `Подписка на ${plan.label}. Оплата Telegram Stars.`,
+        payload,
+        "",
+        "XTR",
+        [{ label: `Подписка на ${plan.label}`, amount: plan.stars }]
+      );
+    } catch (err) {
+      pushDebug("stars", "error", `Invoice creation failed: ${err.message}`);
+      await ctx.reply("⚠️ Не удалось создать счёт в Telegram Stars. Попробуй позже.", {
+        reply_markup: buildBackToMenuKeyboard(),
+      });
+    }
+  });
+
+  bot.on("pre_checkout_query", async (ctx) => {
+    const query = ctx.preCheckoutQuery;
+    const parts = String(query.invoice_payload || "").split(":");
+    const ownerId = Number(parts[1]);
+    const planKey = parts[2];
+    const plan = PLANS[planKey];
+    const valid =
+      parts.length === 4 && parts[0] === "bgstars" &&
+      Number.isSafeInteger(ownerId) && ownerId === query.from.id &&
+      Boolean(plan) && query.currency === "XTR" &&
+      Number(query.total_amount) === plan.stars;
+
+    if (!valid) {
+      await ctx.answerPreCheckoutQuery(false, "Счёт недействителен. Открой магазин и создай новый.");
+      return;
+    }
+    await ctx.answerPreCheckoutQuery(true);
+  });
+
+  bot.on("message:successful_payment", async (ctx) => {
+    const payment = ctx.message.successful_payment;
+    const parts = String(payment.invoice_payload || "").split(":");
+    const userId = assertPositiveIntId(ctx.from.id, "user_id");
+    const planKey = parts[2];
+    const plan = PLANS[planKey];
+    const chargeId = String(payment.telegram_payment_charge_id || "");
+
+    try {
+      if (parts.length !== 4 || parts[0] !== "bgstars" || Number(parts[1]) !== userId ||
+          !plan || payment.currency !== "XTR" || Number(payment.total_amount) !== plan.stars ||
+          !chargeId || chargeId.length > 255) {
+        throw new Error("Invalid Telegram Stars successful_payment payload");
+      }
+      if (!supabase) throw new Error("Supabase not configured");
+
+      const { data, error } = await supabase.rpc("grant_subscription_stars_once", {
+        p_charge_id: chargeId,
+        p_telegram_id: userId,
+        p_plan_key: planKey,
+        p_days: plan.days,
+        p_amount_stars: plan.stars,
+      });
+      if (error) throw error;
+      const result = Array.isArray(data) ? data[0] : data;
+      if (!result?.expires_at) throw new Error("Stars subscription activation returned invalid result");
+
+      await ctx.reply(
+        (result.already ? "✅ <b>Платёж уже учтён</b>\n" : "⭐ <b>Оплата Stars прошла успешно!</b>\n") +
+        `• <b>Тариф:</b> ${plan.label}\n` +
+        `• <b>Списано:</b> ${plan.stars} ⭐\n` +
+        `• <b>Действует до:</b> <code>${new Date(result.expires_at).toLocaleString("ru-RU")}</code>`,
+        { parse_mode: "HTML", reply_markup: buildBackToMenuKeyboard() }
+      );
+      pushDebug("stars", "info", `Granted ${planKey} to ${userId} (charge=${chargeId.slice(0, 24)})`);
+    } catch (err) {
+      pushDebug("stars", "error", `Payment activation failed: ${err.message}`);
+      await ctx.reply("⚠️ Платёж получен, но активация подписки не завершилась. Не оплачивай повторно — обратись в поддержку.", {
+        reply_markup: buildBackToMenuKeyboard(),
+      });
+    }
   });
 
   bot.callbackQuery(/^buy:(7d|30d|90d)$/, async (ctx) => {
