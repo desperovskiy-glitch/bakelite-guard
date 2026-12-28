@@ -17,18 +17,34 @@ const REQUIRED_ENV = [
   "SUPABASE_SERVICE_KEY",
 ];
 
-const missingEnv = REQUIRED_ENV.filter((k) => !process.env[k]);
+function cleanEnv(name, fallback = "") {
+  return String(process.env[name] ?? fallback)
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^Bearer\s+/i, "");
+}
+
+const ENV = {
+  BOT_TOKEN: cleanEnv("BOT_TOKEN"),
+  CRYPTOPAY_TOKEN: cleanEnv("CRYPTOPAY_TOKEN"),
+  CRYPTOPAY_API_URL: cleanEnv("CRYPTOPAY_API_URL", "https://pay.crypt.bot/api").replace(/\/+$/, ""),
+  SUPABASE_URL: cleanEnv("SUPABASE_URL"),
+  SUPABASE_SERVICE_KEY: cleanEnv("SUPABASE_SERVICE_KEY"),
+};
+
+const missingEnv = REQUIRED_ENV.filter((k) => !ENV[k]);
 if (missingEnv.length) {
   console.error(`[env] Missing: ${missingEnv.join(", ")}`);
 }
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB — защита от OOM на Render Free
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const FREE_LIMIT_PER_USER = 1;
+const INVOICE_TTL_MS = 60 * 60 * 1000;
 
 const PLANS = {
-  "7d": { label: "7 дней", days: 7, usdt: "1.5" },
-  "30d": { label: "30 дней", days: 30, usdt: "3" },
-  "90d": { label: "90 дней", days: 90, usdt: "7" },
+  "7d": { label: "7 дней", days: 7, usdt: "1.50" },
+  "30d": { label: "30 дней", days: 30, usdt: "3.00" },
+  "90d": { label: "90 дней", days: 90, usdt: "7.00" },
 };
 
 // 1. Render Free Web Service HTTP server
@@ -48,31 +64,64 @@ server.listen(port, "0.0.0.0", () => {
   console.log(`[http] Listening on 0.0.0.0:${port}`);
 });
 
-// 2. Supabase & CryptoPay
+// 2. Supabase
 const supabase =
-  process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY
-    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY)
+  ENV.SUPABASE_URL && ENV.SUPABASE_SERVICE_KEY
+    ? createClient(ENV.SUPABASE_URL, ENV.SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
     : null;
 
-const cryptoPayUrl = (process.env.CRYPTOPAY_API_URL || "https://pay.crypt.bot/api").replace(/\/+$/, "");
+// In-memory fallbacks & idempotency guards
 const memoryFreeUsed = new Set();
+const activatedInvoices = new Set(); // `${invoiceId}`
+const watchedInvoices = new Map(); // invoiceId -> { userId, planKey, createdAt, chatId }
 
+// 3. CryptoPay client
 async function cryptoPayRequest(method, params = {}) {
-  const res = await fetch(`${cryptoPayUrl}/${method}`, {
+  if (!ENV.CRYPTOPAY_TOKEN) {
+    throw new Error("CRYPTOPAY_TOKEN is empty");
+  }
+
+  const url = `${ENV.CRYPTOPAY_API_URL}/${method}`;
+  const res = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Crypto-Pay-API-Token": process.env.CRYPTOPAY_TOKEN || "",
+      "Crypto-Pay-API-Token": ENV.CRYPTOPAY_TOKEN,
     },
     body: JSON.stringify(params),
+    signal: AbortSignal.timeout(12_000),
   });
-  const data = await res.json();
-  if (!data.ok) {
-    throw new Error(`CryptoPay ${method} failed: ${JSON.stringify(data)}`);
+
+  const rawText = await res.text();
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(`CryptoPay ${method} non-JSON (${res.status}): ${rawText.slice(0, 200)}`);
   }
+
+  if (!res.ok || !data?.ok) {
+    const code = data?.error?.code || res.status;
+    const name = data?.error?.name || "HTTP_ERROR";
+    throw new Error(`CryptoPay ${method} [${code} ${name}]`);
+  }
+
   return data.result;
 }
 
+async function verifyCryptoPayOnStartup() {
+  if (!ENV.CRYPTOPAY_TOKEN) return;
+  try {
+    const me = await cryptoPayRequest("getMe");
+    console.log(`[cryptopay] Connected app_id=${me.app_id} name="${me.name}" url=${ENV.CRYPTOPAY_API_URL}`);
+  } catch (err) {
+    console.error("[cryptopay] Startup check failed:", err.message);
+  }
+}
+
+// 4. Subscriptions & idempotent activation
 async function getSubscription(telegramId) {
   if (!supabase) return null;
   const { data, error } = await supabase
@@ -90,54 +139,81 @@ async function getSubscription(telegramId) {
   return data?.[0] || null;
 }
 
-async function grantSubscription(telegramId, days) {
+async function isInvoiceAlreadyActivated(invoiceId) {
+  const key = String(invoiceId);
+  if (activatedInvoices.has(key)) return true;
+  if (!supabase) return false;
+
+  const { data, error } = await supabase
+    .from("payment_invoices")
+    .select("invoice_id")
+    .eq("invoice_id", Number(invoiceId))
+    .maybeSingle();
+
+  if (error) {
+    // Таблица payment_invoices опциональна — не валим логику, если её ещё нет
+    return false;
+  }
+  if (data) {
+    activatedInvoices.add(key);
+    return true;
+  }
+  return false;
+}
+
+async function markInvoiceActivated(invoiceId, telegramId, planKey, amountUsdt) {
+  const key = String(invoiceId);
+  activatedInvoices.add(key);
+  if (!supabase) return;
+
+  const { error } = await supabase.from("payment_invoices").upsert(
+    {
+      invoice_id: Number(invoiceId),
+      telegram_id: telegramId,
+      plan_key: planKey,
+      amount_usdt: amountUsdt,
+      status: "paid",
+      paid_at: new Date().toISOString(),
+    },
+    { onConflict: "invoice_id" }
+  );
+  if (error && !error.message.includes("payment_invoices")) {
+    console.warn("[supabase] payment_invoices upsert:", error.message);
+  }
+}
+
+async function grantSubscriptionOnce(invoiceId, telegramId, planKey) {
+  const plan = PLANS[planKey] || PLANS["30d"];
+  const already = await isInvoiceAlreadyActivated(invoiceId);
+  if (already) {
+    const current = await getSubscription(telegramId);
+    return { already: true, expiresAt: current?.expires_at || null, plan };
+  }
+
   if (!supabase) throw new Error("Supabase not configured");
   const current = await getSubscription(telegramId);
   const baseMs = current ? new Date(current.expires_at).getTime() : Date.now();
-  const expiresAt = new Date(baseMs + days * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(baseMs + plan.days * 24 * 60 * 60 * 1000).toISOString();
 
   const { error } = await supabase
     .from("subscriptions")
     .insert({ telegram_id: telegramId, expires_at: expiresAt });
   if (error) throw error;
-  return expiresAt;
+
+  await markInvoiceActivated(invoiceId, telegramId, planKey, plan.usdt);
+  watchedInvoices.delete(Number(invoiceId));
+  return { already: false, expiresAt, plan };
 }
 
 async function getFreeUsedCount(telegramId) {
-  if (memoryFreeUsed.has(telegramId)) return FREE_LIMIT_PER_USER;
-  if (!supabase) return 0;
-
-  const { data, error } = await supabase
-    .from("free_usage")
-    .select("used_count")
-    .eq("telegram_id", telegramId)
-    .maybeSingle();
-
-  if (error) {
-    // Если таблица free_usage ещё не создана, не ломаем бота
-    return 0;
-  }
-  return Number(data?.used_count || 0);
+  return memoryFreeUsed.has(telegramId) ? FREE_LIMIT_PER_USER : 0;
 }
 
 async function consumeFreeQuota(telegramId) {
   memoryFreeUsed.add(telegramId);
-  if (!supabase) return;
-
-  const current = await getFreeUsedCount(telegramId);
-  const nextCount = Math.max(current + 1, FREE_LIMIT_PER_USER);
-  const { error } = await supabase
-    .from("free_usage")
-    .upsert(
-      { telegram_id: telegramId, used_count: nextCount, updated_at: new Date().toISOString() },
-      { onConflict: "telegram_id" }
-    );
-  if (error) {
-    console.warn("[supabase] free_usage upsert skipped:", error.message);
-  }
 }
 
-// 3. Forensics / Analysis modules
+// 5. Forensics / Analysis modules
 function esc(v) {
   return String(v)
     .replaceAll("&", "&amp;")
@@ -162,7 +238,7 @@ async function runExif(buf) {
     );
   }
 
-  const interesting = [
+  const priority = [
     "Make",
     "Model",
     "Software",
@@ -177,14 +253,14 @@ async function runExif(buf) {
   ];
 
   const rows = [];
-  for (const key of interesting) {
+  for (const key of priority) {
     if (meta[key] !== undefined && meta[key] !== null) {
       rows.push(`• <b>${esc(key)}:</b> <code>${esc(String(meta[key]))}</code>`);
     }
   }
 
   const extra = Object.entries(meta)
-    .filter(([k]) => !interesting.includes(k))
+    .filter(([k]) => !priority.includes(k))
     .slice(0, 12)
     .map(([k, v]) => `• <b>${esc(k)}:</b> <code>${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</code>`);
 
@@ -314,8 +390,8 @@ async function runDocMeta(buf, filename = "") {
   );
 }
 
-// 4. Keyboards & UI
-const userMode = new Map(); // telegramId -> 'exif' | 'ela' | 'qr' | 'docmeta'
+// 6. Bot & UI
+const userMode = new Map();
 
 function buildMainMenu() {
   return new InlineKeyboard()
@@ -330,11 +406,11 @@ function buildMainMenu() {
 
 function buildShopMenu() {
   return new InlineKeyboard()
-    .text("7 дней — 1.5 USDT", "buy:7d")
+    .text("7 дней — 1.50 USDT", "buy:7d")
     .row()
-    .text("30 дней — 3 USDT", "buy:30d")
+    .text("30 дней — 3.00 USDT", "buy:30d")
     .row()
-    .text("90 дней — 7 USDT", "buy:90d")
+    .text("90 дней — 7.00 USDT", "buy:90d")
     .row()
     .text("⬅️ Назад в меню", "nav:main");
 }
@@ -361,10 +437,11 @@ async function renderStartMessage(ctx) {
   );
 }
 
-// 5. Bot setup
 let bot = null;
-if (process.env.BOT_TOKEN) {
-  bot = new Bot(process.env.BOT_TOKEN);
+let invoiceWatcher = null;
+
+if (ENV.BOT_TOKEN) {
+  bot = new Bot(ENV.BOT_TOKEN);
 
   bot.command("start", async (ctx) => {
     await ctx.reply(await renderStartMessage(ctx), {
@@ -393,7 +470,7 @@ if (process.env.BOT_TOKEN) {
       "━━━━━━━━━━━━━━━━━━\n" +
       `• <b>Текущий статус:</b> ${statusText}\n` +
       "• <b>Оплата:</b> CryptoBot (USDT)\n" +
-      "• <b>Активация:</b> сразу после проверки счёта\n\n" +
+      "• <b>Активация:</b> авто + по кнопке проверки\n\n" +
       "Выбери тариф:";
 
     await ctx.editMessageText(text, {
@@ -430,11 +507,24 @@ if (process.env.BOT_TOKEN) {
         asset: "USDT",
         amount: plan.usdt,
         description: `BAKELITE GUARD — ${plan.label}`,
-        payload: `${ctx.from.id}:${planKey}`,
+        payload: `${ctx.from.id}:${planKey}:${Date.now()}`,
+        expires_in: 3600,
+      });
+
+      const payUrl = invoice.bot_invoice_url || invoice.pay_url;
+      if (!payUrl) {
+        throw new Error("CryptoPay returned no payment URL");
+      }
+
+      watchedInvoices.set(Number(invoice.invoice_id), {
+        userId: ctx.from.id,
+        planKey,
+        createdAt: Date.now(),
+        chatId: ctx.chat.id,
       });
 
       const kb = new InlineKeyboard()
-        .url("💳 Оплатить в CryptoBot", invoice.bot_invoice_url)
+        .url("💳 Оплатить в CryptoBot", payUrl)
         .row()
         .text("✅ Проверить оплату", `check:${invoice.invoice_id}:${planKey}`)
         .row()
@@ -451,7 +541,7 @@ if (process.env.BOT_TOKEN) {
     } catch (err) {
       console.error("[cryptopay:create]", err);
       await ctx.reply(
-        "⚠️ Не удалось создать счёт в CryptoPay. Проверь <code>CRYPTOPAY_TOKEN</code>.",
+        `⚠️ Ошибка создания счёта: <code>${esc(err.message)}</code>`,
         { parse_mode: "HTML", reply_markup: buildShopMenu() }
       );
     }
@@ -459,37 +549,94 @@ if (process.env.BOT_TOKEN) {
 
   bot.callbackQuery(/^check:(\d+):(7d|30d|90d)$/, async (ctx) => {
     const invoiceId = Number(ctx.match[1]);
-    const plan = PLANS[ctx.match[2]];
+    const planKey = ctx.match[2];
     await ctx.answerCallbackQuery();
 
     try {
+      if (await isInvoiceAlreadyActivated(invoiceId)) {
+        const sub = await getSubscription(ctx.from.id);
+        await ctx.reply(
+          "✅ Этот счёт уже был активирован ранее.\n" +
+            (sub ? `Подписка активна до <code>${new Date(sub.expires_at).toLocaleString("ru-RU")}</code>` : ""),
+          { parse_mode: "HTML", reply_markup: buildMainMenu() }
+        );
+        return;
+      }
+
       const res = await cryptoPayRequest("getInvoices", { invoice_ids: String(invoiceId) });
       const inv = res?.items?.[0];
 
       if (inv?.status === "paid") {
-        const expiresAt = await grantSubscription(ctx.from.id, plan.days);
+        const { already, expiresAt, plan } = await grantSubscriptionOnce(invoiceId, ctx.from.id, planKey);
         await ctx.reply(
-          "🎉 <b>Подписка активирована</b>\n" +
+          (already ? "✅ <b>Подписка уже учтена</b>\n" : "🎉 <b>Подписка активирована</b>\n") +
             `• <b>Тариф:</b> ${plan.label}\n` +
-            `• <b>Действует до:</b> <code>${new Date(expiresAt).toLocaleString("ru-RU")}</code>`,
+            (expiresAt ? `• <b>Действует до:</b> <code>${new Date(expiresAt).toLocaleString("ru-RU")}</code>` : ""),
           { parse_mode: "HTML", reply_markup: buildMainMenu() }
         );
       } else {
         await ctx.reply(
-          `⏳ Статус счёта <code>${invoiceId}</code>: <b>${esc(inv?.status || "pending")}</b>`,
+          `⏳ Статус счёта <code>${invoiceId}</code>: <b>${esc(inv?.status || "active")}</b>`,
           { parse_mode: "HTML" }
         );
       }
     } catch (err) {
       console.error("[cryptopay:check]", err);
-      await ctx.reply("⚠️ Ошибка при проверке статуса счёта.", { parse_mode: "HTML" });
+      await ctx.reply(`⚠️ Ошибка проверки счёта: <code>${esc(err.message)}</code>`, {
+        parse_mode: "HTML",
+      });
     }
   });
 
+  // Background watcher for active invoices (every 20s)
+  invoiceWatcher = setInterval(async () => {
+    if (!watchedInvoices.size || !ENV.CRYPTOPAY_TOKEN) return;
+
+    const now = Date.now();
+    const activeIds = [];
+    for (const [id, meta] of watchedInvoices.entries()) {
+      if (now - meta.createdAt > INVOICE_TTL_MS) {
+        watchedInvoices.delete(id);
+      } else {
+        activeIds.push(id);
+      }
+    }
+    if (!activeIds.length) return;
+
+    try {
+      const res = await cryptoPayRequest("getInvoices", { invoice_ids: activeIds.join(",") });
+      for (const inv of res?.items || []) {
+        const id = Number(inv.invoice_id);
+        const meta = watchedInvoices.get(id);
+        if (!meta) continue;
+
+        if (inv.status === "paid") {
+          const { already, expiresAt, plan } = await grantSubscriptionOnce(id, meta.userId, meta.planKey);
+          if (!already) {
+            await bot.api
+              .sendMessage(
+                meta.chatId,
+                "🎉 <b>Оплата подтверждена автоматически</b>\n" +
+                  `• <b>Тариф:</b> ${plan.label}\n` +
+                  (expiresAt ? `• <b>Действует до:</b> <code>${new Date(expiresAt).toLocaleString("ru-RU")}</code>` : ""),
+                { parse_mode: "HTML", reply_markup: buildMainMenu() }
+              )
+              .catch(() => {});
+          }
+        } else if (inv.status === "expired") {
+          watchedInvoices.delete(id);
+        }
+      }
+    } catch (err) {
+      console.warn("[cryptopay:watcher]", err.message);
+    }
+  }, 20_000);
+  invoiceWatcher.unref();
+
   async function downloadTelegramFile(ctx, fileId) {
     const file = await ctx.api.getFile(fileId);
-    const url = `https://api.telegram.org/file/bot${process.env.BOT_TOKEN}/${file.file_path}`;
-    const res = await fetch(url);
+    const url = `https://api.telegram.org/file/bot${ENV.BOT_TOKEN}/${file.file_path}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
     if (!res.ok) throw new Error(`Download failed: ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   }
@@ -582,6 +729,8 @@ if (process.env.BOT_TOKEN) {
     console.error("[bot] Error:", err.error || err);
   });
 
+  verifyCryptoPayOnStartup();
+
   bot
     .start({
       dropPendingUpdates: false,
@@ -592,6 +741,7 @@ if (process.env.BOT_TOKEN) {
 
 async function shutdown(signal) {
   console.log(`[app] ${signal} received`);
+  if (invoiceWatcher) clearInterval(invoiceWatcher);
   try {
     if (bot) await bot.stop();
   } catch (e) {
