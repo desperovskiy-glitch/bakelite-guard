@@ -25,21 +25,14 @@ function cleanEnv(name, fallback = "") {
 }
 
 function normalizeCryptoPayUrl(rawUrl) {
-  const cleaned = String(rawUrl || "")
-    .trim()
-    .replace(/^["'<(]+|["'>)\]]+$/g, "")
+  const fallback = "https://pay.crypt.bot/api";
+  const str = String(rawUrl ?? "").trim();
+  const mdMatch = str.match(/^\[([^\]]+)\]\(([^)]+)\)/);
+  const candidate = (mdMatch ? mdMatch[2] || mdMatch[1] : str)
+    .replace(/^[\s"'<(\[]+|[\s"'>)\]]+$/g, "")
     .replace(/\/+$/, "");
 
-  const fallback = "https://pay.crypt.bot/api";
-  const candidate = cleaned || fallback;
-
-  let parsed;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error(`Invalid CRYPTOPAY_API_URL: "${cleaned}"`);
-  }
-
+  const parsed = new URL(candidate || fallback);
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(`Unsupported CRYPTOPAY_API_URL protocol: ${parsed.protocol}`);
   }
@@ -83,7 +76,6 @@ const PLANS = {
   "90d": { label: "90 дней", days: 90, usdt: "7.00" },
 };
 
-// Базовая защита от SQLi / некорректных параметров на границе входа
 function assertPositiveIntId(value, fieldName = "id") {
   const num = typeof value === "number" ? value : Number(String(value ?? "").trim());
   if (!Number.isSafeInteger(num) || num <= 0) {
@@ -106,7 +98,6 @@ function sanitizeIdentifier(value, maxLen = 64) {
     .slice(0, maxLen);
 }
 
-// Debug ring buffer (last 80 events, redacted)
 const debugLogs = [];
 let cryptoPayStatus = { ok: null, appId: null, name: null, lastError: null, checkedAt: null };
 let lastBotError = null;
@@ -133,7 +124,7 @@ function isAdmin(userId) {
   return Number.isSafeInteger(safeId) && ENV.ADMIN_IDS.includes(safeId);
 }
 
-// 1. Render Free Web Service HTTP server
+// 1. Render HTTP server
 const port = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
   const path = (req.url || "/").split("?")[0];
@@ -187,11 +178,10 @@ const supabase =
       })
     : null;
 
-// In-memory state & idempotency guards
 const memoryFreeUsed = new Set();
 const activatedInvoices = new Set();
-const watchedInvoices = new Map(); // invoiceId -> { userId, planKey, createdAt, chatId }
-const userMode = new Map(); // telegramId -> 'exif' | 'ela' | 'qr' | 'docmeta'
+const watchedInvoices = new Map();
+const userMode = new Map();
 
 // 3. CryptoPay client
 async function cryptoPayRequest(method, params = {}) {
@@ -204,8 +194,8 @@ async function cryptoPayRequest(method, params = {}) {
     throw new Error("Invalid CryptoPay method");
   }
 
-  const baseUrl = normalizeCryptoPayUrl(ENV.CRYPTOPAY_API_URL);
-  const endpoint = new URL(`${baseUrl}/${safeMethod}`).toString();
+  const base = new URL(normalizeCryptoPayUrl(ENV.CRYPTOPAY_API_URL));
+  const endpoint = `${base.origin}${base.pathname.replace(/\/+$/, "")}/${safeMethod}`;
 
   const res = await fetch(endpoint, {
     method: "POST",
@@ -370,7 +360,7 @@ async function consumeFreeQuota(telegramId) {
   memoryFreeUsed.add(safeUserId);
 }
 
-// 5. Forensics / Analysis modules
+// 5. Forensics
 function esc(v) {
   return String(v)
     .replaceAll("&", "&amp;")
@@ -828,7 +818,6 @@ if (ENV.BOT_TOKEN) {
     }
   });
 
-  // Background watcher for active invoices (every 20s)
   invoiceWatcher = setInterval(async () => {
     if (!watchedInvoices.size || !ENV.CRYPTOPAY_TOKEN) return;
 
