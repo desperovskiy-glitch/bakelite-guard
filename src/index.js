@@ -49,11 +49,21 @@ async function hasPurchase(userId) {
   if (error) throw error;
   return Boolean(data?.length);
 }
-async function downloadLink(version) {
-  if (!version?.storage_path) return null;
-  const { data, error } = await supabase.storage.from(ENV.STORAGE_BUCKET).createSignedUrl(version.storage_path, 300);
-  if (error) throw error;
-  return data?.signedUrl ?? null;
+function getStoragePaths(version) {
+  const raw = String(version?.storage_path || '').trim();
+  if (!raw) return [];
+  if (raw.startsWith('[')) {
+    const paths = JSON.parse(raw);
+    if (!Array.isArray(paths) || paths.length < 2 || paths.some(p => typeof p !== 'string' || !p.trim())) throw new Error('Invalid split APK storage_path');
+    return paths.map(p => p.trim());
+  }
+  return [raw];
+}
+async function downloadLinks(version) {
+  const paths = getStoragePaths(version);
+  const results = await Promise.all(paths.map(path => supabase.storage.from(ENV.STORAGE_BUCKET).createSignedUrl(path, 3600)));
+  for (const result of results) if (result.error) throw result.error;
+  return results.map(r => r.data?.signedUrl).filter(Boolean);
 }
 async function sendOwnedDownload(ctx, heading = '📦 FLIPPER ORANGE') {
   if (!await hasPurchase(ctx.from.id)) {
@@ -61,11 +71,15 @@ async function sendOwnedDownload(ctx, heading = '📦 FLIPPER ORANGE') {
   }
   const version = await getCurrentVersion();
   if (!version) { await ctx.reply('APK пока не загружен. Попробуй позже.', { reply_markup: back() }); return; }
-  const url = await downloadLink(version);
-  if (!url) { await ctx.reply('Не удалось сформировать ссылку на APK. Напиши в поддержку.', { reply_markup: back() }); return; }
-  await ctx.reply(`${heading}\nВерсия: <b>${esc(version.version_name)}</b>\nСсылка действует 5 минут.`, {
-    parse_mode: 'HTML', reply_markup: new InlineKeyboard().url('⬇️ Скачать APK', url).row().text('🏠 В магазин', 'nav:home')
-  });
+  const urls = await downloadLinks(version);
+  if (!urls.length) { await ctx.reply('Не удалось сформировать ссылку на APK. Напиши в поддержку.', { reply_markup: back() }); return; }
+  const keyboard = new InlineKeyboard();
+  if (urls.length === 1) keyboard.url('⬇️ Скачать APK', urls[0]);
+  else urls.forEach((url, i) => keyboard.url(`⬇️ Часть ${i + 1}/${urls.length}`, url).row());
+  keyboard.row().text('🏠 В магазин', 'nav:home');
+  const note = urls.length > 1 ? '\nФайл разделён на части. Скачай все части в одну папку.' : '';
+  await ctx.reply(`${heading}\nВерсия: <b>${esc(version.version_name)}</b>\nСсылки действуют 60 минут.${note}`, { parse_mode: 'HTML', reply_markup: keyboard });
+  if (urls.length > 1) await ctx.reply('Windows: открой CMD в папке с частями и выполни:\n<code>copy /b FLIPPER_ORANGE.part1+FLIPPER_ORANGE.part2 FLIPPER_ORANGE.apk</code>\nЕсли частей больше двух, добавь их имена в правильном порядке.', { parse_mode: 'HTML' });
   await supabase.from('download_logs').insert({ telegram_id: Number(ctx.from.id), version_id: version.id }).then(({ error }) => { if (error) log('warn', `download log: ${error.message}`); });
 }
 async function homeText() {
