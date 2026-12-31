@@ -49,21 +49,14 @@ async function hasPurchase(userId) {
   if (error) throw error;
   return Boolean(data?.length);
 }
-function getStoragePaths(version) {
+async function downloadLink(version) {
   const raw = String(version?.storage_path || '').trim();
-  if (!raw) return [];
-  if (raw.startsWith('[')) {
-    const paths = JSON.parse(raw);
-    if (!Array.isArray(paths) || paths.length < 2 || paths.some(p => typeof p !== 'string' || !p.trim())) throw new Error('Invalid split APK storage_path');
-    return paths.map(p => p.trim());
-  }
-  return [raw];
-}
-async function downloadLinks(version) {
-  const paths = getStoragePaths(version);
-  const results = await Promise.all(paths.map(path => supabase.storage.from(ENV.STORAGE_BUCKET).createSignedUrl(path, 3600)));
-  for (const result of results) if (result.error) throw result.error;
-  return results.map(r => r.data?.signedUrl).filter(Boolean);
+  if (!raw) return null;
+  let parsed;
+  try { parsed = new URL(raw); } catch { return null; }
+  // Public GitHub Release asset URL. The bot gates delivery, but the URL itself can be forwarded.
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com' || !/^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/.+/.test(parsed.pathname)) return null;
+  return parsed.toString();
 }
 async function sendOwnedDownload(ctx, heading = '📦 FLIPPER ORANGE') {
   if (!await hasPurchase(ctx.from.id)) {
@@ -71,15 +64,11 @@ async function sendOwnedDownload(ctx, heading = '📦 FLIPPER ORANGE') {
   }
   const version = await getCurrentVersion();
   if (!version) { await ctx.reply('APK пока не загружен. Попробуй позже.', { reply_markup: back() }); return; }
-  const urls = await downloadLinks(version);
-  if (!urls.length) { await ctx.reply('Не удалось сформировать ссылку на APK. Напиши в поддержку.', { reply_markup: back() }); return; }
-  const keyboard = new InlineKeyboard();
-  if (urls.length === 1) keyboard.url('⬇️ Скачать APK', urls[0]);
-  else urls.forEach((url, i) => keyboard.url(`⬇️ Часть ${i + 1}/${urls.length}`, url).row());
-  keyboard.row().text('🏠 В магазин', 'nav:home');
-  const note = urls.length > 1 ? '\nФайл разделён на части. Скачай все части в одну папку.' : '';
-  await ctx.reply(`${heading}\nВерсия: <b>${esc(version.version_name)}</b>\nСсылки действуют 60 минут.${note}`, { parse_mode: 'HTML', reply_markup: keyboard });
-  if (urls.length > 1) await ctx.reply('Windows: открой CMD в папке с частями и выполни:\n<code>copy /b FLIPPER_ORANGE.part1+FLIPPER_ORANGE.part2 FLIPPER_ORANGE.apk</code>\nЕсли частей больше двух, добавь их имена в правильном порядке.', { parse_mode: 'HTML' });
+  const url = await downloadLink(version);
+  if (!url) { await ctx.reply('Не удалось сформировать ссылку на APK. Напиши в поддержку.', { reply_markup: back() }); return; }
+  await ctx.reply(`${heading}\nВерсия: <b>${esc(version.version_name)}</b>\nСсылка на текущий релиз:`, {
+    parse_mode: 'HTML', reply_markup: new InlineKeyboard().url('⬇️ Скачать APK', url).row().text('🏠 В магазин', 'nav:home')
+  });
   await supabase.from('download_logs').insert({ telegram_id: Number(ctx.from.id), version_id: version.id }).then(({ error }) => { if (error) log('warn', `download log: ${error.message}`); });
 }
 async function homeText() {
@@ -125,27 +114,33 @@ async function sendCryptoInvoice(ctx) {
   });
 }
 
-async function adminUpload(ctx) {
-  const doc = ctx.message?.document;
-  if (!doc || !String(doc.file_name || '').toLowerCase().endsWith('.apk')) {
-    await ctx.reply('Пришли APK как документ с подписью /setapk.'); return;
+async function adminSetRelease(ctx) {
+  const args = String(ctx.match || '').trim();
+  const match = args.match(/^(\S+)\s+(https:\/\/github\.com\/[^\s]+)$/i);
+  if (!match) {
+    await ctx.reply('Формат: /setrelease 1.0.0 https://github.com/OWNER/REPO/releases/download/TAG/FLIPPER_ORANGE.apk');
+    return;
   }
-  const versionName = String(ctx.message.caption || '').replace(/^\/setapk\s*/i, '').trim();
-  if (!versionName) { await ctx.reply('Добавь версию в подписи к файлу: /setapk 1.0.0'); return; }
-  if (doc.file_size > 19 * 1024 * 1024) { await ctx.reply('Файл больше 19 МБ. Облачный Telegram Bot API не позволяет надёжно скачать такой файл этим способом.'); return; }
-  const file = await ctx.api.getFile(doc.file_id);
-  const response = await fetch(`https://api.telegram.org/file/bot${ENV.BOT_TOKEN}/${file.file_path}`);
-  if (!response.ok) throw new Error(`Telegram file download failed: ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const path = `releases/${Date.now()}-${doc.file_name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-  const { error: uploadError } = await supabase.storage.from(ENV.STORAGE_BUCKET).upload(path, bytes, { contentType: 'application/vnd.android.package-archive', upsert: false });
-  if (uploadError) throw uploadError;
+  const versionName = match[1];
+  const releaseUrl = match[2];
+  let parsed;
+  try { parsed = new URL(releaseUrl); } catch { parsed = null; }
+  if (!parsed || parsed.protocol !== 'https:' || parsed.hostname !== 'github.com' || !/^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/.+/.test(parsed.pathname) || !parsed.pathname.toLowerCase().endsWith('.apk')) {
+    await ctx.reply('Нужна прямая HTTPS-ссылка на APK-файл из GitHub Releases.');
+    return;
+  }
   const { error: clearError } = await supabase.from('app_versions').update({ is_current: false }).eq('is_current', true);
   if (clearError) throw clearError;
-  const { error } = await supabase.from('app_versions').insert({ version_name: versionName, storage_path: path, release_notes: 'Описание релиза не добавлено.', is_current: true });
+  const { error } = await supabase.from('app_versions').insert({
+    version_name: versionName,
+    storage_path: parsed.toString(),
+    release_notes: 'Описание релиза не добавлено.',
+    is_current: true
+  });
   if (error) throw error;
-  await ctx.reply(`✅ APK загружен. Текущая версия: ${esc(versionName)}`, { parse_mode: 'HTML' });
+  await ctx.reply(`✅ Релиз ${esc(versionName)} сохранён. Новая версия назначена текущей.`, { parse_mode: 'HTML' });
 }
+
 
 const port = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
@@ -169,7 +164,7 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     const price = await getSetting('price_stars', ENV.APP_PRICE_STARS || 0);
     const version = await getCurrentVersion();
     const { count } = await supabase.from('purchases').select('*', { count: 'exact', head: true }).eq('status', 'paid');
-    await ctx.reply(`🛠 <b>Админ-панель FLIPPER ORANGE</b>\nЦена: <b>${esc(price)} ⭐</b>\nCryptoBot: <b>${esc(await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0'))} USDT</b>\nВерсия: <b>${esc(version?.version_name || 'не загружена')}</b>\nПродаж: <b>${count ?? 0}</b>\n\nКоманды:\n/setprice 500 (Stars)\n/setpriceusdt 5.00\n/setapk 1.0.0 (затем приложи APK документом с той же подписью)\n/setchangelog текст обновления\n/stats`, { parse_mode: 'HTML' });
+    await ctx.reply(`🛠 <b>Админ-панель FLIPPER ORANGE</b>\nЦена: <b>${esc(price)} ⭐</b>\nCryptoBot: <b>${esc(await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0'))} USDT</b>\nВерсия: <b>${esc(version?.version_name || 'не загружена')}</b>\nПродаж: <b>${count ?? 0}</b>\n\nКоманды:\n/setprice 500 (Stars)\n/setpriceusdt 5.00\n/setrelease 1.0.0 https://github.com/OWNER/REPO/releases/download/TAG/FLIPPER_ORANGE.apk\n/setchangelog текст обновления\n/stats`, { parse_mode: 'HTML' });
   });
   bot.command('setprice', async ctx => {
     if (!isAdmin(ctx.from.id)) return ctx.reply('Нет доступа.');
@@ -195,9 +190,10 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     const { count, error } = await supabase.from('purchases').select('*', { count: 'exact', head: true }).eq('status', 'paid');
     if (error) throw error; await ctx.reply(`Подтверждённых покупок: ${count ?? 0}`);
   });
-  bot.on('message:document', async ctx => {
-    if (!isAdmin(ctx.from.id) || !String(ctx.message.caption || '').startsWith('/setapk')) return;
-    try { await adminUpload(ctx); } catch (e) { log('error', `APK upload: ${e.message}`); await ctx.reply(`Ошибка загрузки APK: ${esc(e.message)}`, { parse_mode: 'HTML' }); }
+  bot.command('setrelease', async ctx => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply('Нет доступа.');
+    try { await adminSetRelease(ctx); }
+    catch (e) { log('error', `GitHub release setup: ${e.message}`); await ctx.reply(`Ошибка сохранения релиза: ${esc(e.message)}`, { parse_mode: 'HTML' }); }
   });
   bot.callbackQuery('nav:home', async ctx => { await ctx.answerCallbackQuery(); await ctx.editMessageText(await homeText(), { parse_mode: 'HTML', reply_markup: homeKeyboard() }).catch(() => ctx.reply('Магазин:', { reply_markup: homeKeyboard() })); });
   bot.callbackQuery('store:buy:stars', async ctx => { await ctx.answerCallbackQuery(); try { await sendStarsInvoice(ctx); } catch (e) { log('error', `Stars invoice: ${e.message}`); await ctx.reply('Не удалось создать счёт Stars. Попробуй позже.'); } });
@@ -236,7 +232,7 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     const p = ctx.message.successful_payment; const parts = String(p.invoice_payload || '').split(':');
     try {
       const price = Number(await getSetting('price_stars', ENV.APP_PRICE_STARS || 0));
-      if (parts.length !== 4 || parts[0] !== 'flipperorange' || Number(parts[1]) !== ctx.from.id || Number(parts[3]) !== Number(p.total_amount) || p.currency !== 'XTR' || Number(p.total_amount) <= 0 || !p.telegram_payment_charge_id) throw new Error('Payment validation failed');
+      if (parts.length !== 4 || parts[0] !== 'flipperorange' || Number(parts[1]) !== ctx.from.id || Number(parts[3]) !== price || Number(parts[3]) !== Number(p.total_amount) || p.currency !== 'XTR' || Number(p.total_amount) <= 0 || !p.telegram_payment_charge_id) throw new Error('Payment validation failed');
       const { error } = await supabase.from('purchases').insert({ telegram_id: Number(ctx.from.id), payment_method: 'stars', payment_reference: `stars:${p.telegram_payment_charge_id}`, telegram_payment_charge_id: p.telegram_payment_charge_id, provider_payment_charge_id: p.provider_payment_charge_id || null, amount_paid: Number(p.total_amount), currency: 'XTR', status: 'paid' });
       if (error) {
         if (error.code !== '23505') throw error;
