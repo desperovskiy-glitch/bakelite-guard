@@ -226,9 +226,9 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
       const { error } = await supabase.from('purchases').insert({ telegram_id: Number(ctx.from.id), payment_method: 'stars', payment_reference: `stars:${p.telegram_payment_charge_id}`, telegram_payment_charge_id: p.telegram_payment_charge_id, provider_payment_charge_id: p.provider_payment_charge_id || null, amount_paid: Number(p.total_amount), currency: 'XTR', status: 'paid' });
       if (error) {
         if (error.code !== '23505') throw error;
-        const { data: existing, error: lookupError } = await supabase.from('purchases').select('telegram_id, amount_stars, currency').eq('telegram_payment_charge_id', p.telegram_payment_charge_id).maybeSingle();
+        const { data: existing, error: lookupError } = await supabase.from('purchases').select('telegram_id, amount_paid, currency').eq('telegram_payment_charge_id', p.telegram_payment_charge_id).maybeSingle();
         if (lookupError) throw lookupError;
-        if (!existing || Number(existing.telegram_id) !== Number(ctx.from.id) || Number(existing.amount_stars) !== Number(p.total_amount) || existing.currency !== 'XTR') throw new Error('Duplicate payment charge does not match this buyer');
+        if (!existing || Number(existing.telegram_id) !== Number(ctx.from.id) || Number(existing.amount_paid) !== Number(p.total_amount) || existing.currency !== 'XTR') throw new Error('Duplicate payment charge does not match this buyer');
       }
       await ctx.reply('⭐ <b>Оплата подтверждена!</b> Покупка привязана к твоему Telegram-аккаунту.', { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('📦 Получить APK', 'store:download') });
       log('info', `Purchase confirmed for Telegram user ${ctx.from.id}`);
