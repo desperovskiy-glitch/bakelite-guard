@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { Bot, InlineKeyboard } from 'grammy';
 import { createClient } from '@supabase/supabase-js';
+import { createInvoice as createCryptoInvoice, getInvoices as getCryptoInvoices } from './payments/cryptopay.js';
 import 'dotenv/config';
 
 const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim().replace(/^['"]|['"]$/g, '');
@@ -11,6 +12,8 @@ const ENV = {
   ADMIN_IDS: env('ADMIN_IDS').split(',').map(x => Number(x.trim())).filter(x => Number.isSafeInteger(x) && x > 0),
   STORAGE_BUCKET: env('STORAGE_BUCKET', 'app-releases'),
   APP_PRICE_STARS: Number(env('APP_PRICE_STARS', '0')),
+  APP_PRICE_USDT: env('APP_PRICE_USDT', '0'),
+  CRYPTOPAY_TOKEN: env('CRYPTOPAY_TOKEN'),
 };
 const missing = ['BOT_TOKEN', 'SUPABASE_URL', 'SUPABASE_SERVICE_KEY'].filter(k => !ENV[k]);
 const supabase = ENV.SUPABASE_URL && ENV.SUPABASE_SERVICE_KEY
@@ -68,15 +71,17 @@ async function sendOwnedDownload(ctx, heading = '📦 FLIPPER ORANGE') {
 async function homeText() {
   const version = await getCurrentVersion();
   const price = Number(await getSetting('price_stars', ENV.APP_PRICE_STARS || 0));
-  return '🟠 <b>FLIPPER ORANGE</b>\n━━━━━━━━━━━━━━━━━━\nНезависимое Android-приложение с инструментами для работы с NFC, BLE, Wi-Fi, ИК-сигналами, протоколами и совместимым внешним оборудованием.\n\n• Часть функций работает непосредственно на Android.\n• Для отдельных радиочастотных и аппаратных функций нужны совместимые внешние устройства.\n• Инструкция и FAQ находятся внутри приложения.\n\n' + `Текущая версия: <b>${esc(version?.version_name || 'пока не загружена')}</b>\n` + `Стоимость: <b>${price > 0 ? `${price} ⭐` : 'устанавливается администратором'}</b>\n\nВыбери действие:`;
+  const usdt = await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0');
+  return '🟠 <b>FLIPPER ORANGE</b>\n━━━━━━━━━━━━━━━━━━\nНезависимое Android-приложение с инструментами для работы с NFC, BLE, Wi-Fi, ИК-сигналами, протоколами и совместимым внешним оборудованием.\n\n• Часть функций работает непосредственно на Android.\n• Для отдельных радиочастотных и аппаратных функций нужны совместимые внешние устройства.\n• Инструкция и FAQ находятся внутри приложения.\n\n' + `Текущая версия: <b>${esc(version?.version_name || 'пока не загружена')}</b>\n` + `Стоимость: <b>${price > 0 ? `${price} ⭐` : '—'} / ${esc(usdt)} USDT</b>\n\nВыбери действие:`;
 }
 function homeKeyboard() {
-  return new InlineKeyboard().text('🛒 Купить FLIPPER ORANGE', 'store:buy').row()
+  return new InlineKeyboard().text('⭐ Купить за Stars', 'store:buy:stars').row()
+    .text('💎 Купить через CryptoBot', 'store:buy:crypto').row()
     .text('📦 Моя покупка / Скачать', 'store:download').row()
     .text('🔄 Проверить обновления', 'store:update').row()
     .text('ℹ️ О приложении', 'store:about');
 }
-async function sendInvoice(ctx) {
+async function sendStarsInvoice(ctx) {
   const price = Number(await getSetting('price_stars', ENV.APP_PRICE_STARS || 0));
   if (!Number.isSafeInteger(price) || price <= 0) {
     await ctx.reply('Продажа ещё не настроена: администратор должен установить цену в Stars.', { reply_markup: back() }); return;
@@ -87,6 +92,25 @@ async function sendInvoice(ctx) {
   const payload = `flipperorange:${ctx.from.id}:${Date.now()}:${price}`;
   await ctx.api.sendInvoice(ctx.chat.id, 'FLIPPER ORANGE', 'Разовая покупка приложения FLIPPER ORANGE. После подтверждения оплаты появится ссылка на APK.', payload, '', 'XTR', [{ label: 'FLIPPER ORANGE — бессрочная лицензия на получение релизов', amount: price }]);
 }
+async function sendCryptoInvoice(ctx) {
+  if (!ENV.CRYPTOPAY_TOKEN) throw new Error('CRYPTOPAY_TOKEN is not configured');
+  const amount = String(await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0')).trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(amount) || Number(amount) <= 0) {
+    await ctx.reply('Оплата CryptoBot пока не настроена: администратор должен установить цену в USDT.', { reply_markup: back() }); return;
+  }
+  if (await hasPurchase(ctx.from.id)) {
+    await ctx.reply('Эта покупка уже привязана к твоему Telegram-аккаунту.', { reply_markup: new InlineKeyboard().text('📦 Получить APK', 'store:download') }); return;
+  }
+  const payload = `flipperorange:${ctx.from.id}:${Date.now()}`;
+  const invoice = await createCryptoInvoice(amount, payload, 'FLIPPER ORANGE — разовая покупка');
+  const invoiceId = String(invoice.invoice_id || '');
+  const payUrl = invoice.bot_invoice_url || invoice.pay_url;
+  if (!/^\d+$/.test(invoiceId) || !payUrl) throw new Error('CryptoBot returned an invalid invoice');
+  await ctx.reply(`💎 <b>Счёт CryptoBot создан</b>\nСумма: <b>${esc(amount)} USDT</b>\nID: <code>${esc(invoiceId)}</code>\n\nПосле оплаты нажми «Проверить оплату».`, {
+    parse_mode: 'HTML', reply_markup: new InlineKeyboard().url('💎 Оплатить в CryptoBot', payUrl).row().text('✅ Проверить оплату', `store:checkcrypto:${invoiceId}`).row().text('🏠 В магазин', 'nav:home')
+  });
+}
+
 async function adminUpload(ctx) {
   const doc = ctx.message?.document;
   if (!doc || !String(doc.file_name || '').toLowerCase().endsWith('.apk')) {
@@ -131,13 +155,19 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     const price = await getSetting('price_stars', ENV.APP_PRICE_STARS || 0);
     const version = await getCurrentVersion();
     const { count } = await supabase.from('purchases').select('*', { count: 'exact', head: true }).eq('status', 'paid');
-    await ctx.reply(`🛠 <b>Админ-панель FLIPPER ORANGE</b>\nЦена: <b>${esc(price)} ⭐</b>\nВерсия: <b>${esc(version?.version_name || 'не загружена')}</b>\nПродаж: <b>${count ?? 0}</b>\n\nКоманды:\n/setprice 500\n/setapk 1.0.0 (затем приложи APK документом с той же подписью)\n/setchangelog текст обновления\n/stats`, { parse_mode: 'HTML' });
+    await ctx.reply(`🛠 <b>Админ-панель FLIPPER ORANGE</b>\nЦена: <b>${esc(price)} ⭐</b>\nCryptoBot: <b>${esc(await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0'))} USDT</b>\nВерсия: <b>${esc(version?.version_name || 'не загружена')}</b>\nПродаж: <b>${count ?? 0}</b>\n\nКоманды:\n/setprice 500 (Stars)\n/setpriceusdt 5.00\n/setapk 1.0.0 (затем приложи APK документом с той же подписью)\n/setchangelog текст обновления\n/stats`, { parse_mode: 'HTML' });
   });
   bot.command('setprice', async ctx => {
     if (!isAdmin(ctx.from.id)) return ctx.reply('Нет доступа.');
     const n = Number(ctx.match?.trim());
     if (!Number.isSafeInteger(n) || n < 1 || n > 100000) return ctx.reply('Формат: /setprice 500');
     await setSetting('price_stars', n); await ctx.reply(`Цена установлена: ${n} ⭐`);
+  });
+  bot.command('setpriceusdt', async ctx => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply('Нет доступа.');
+    const amount = String(ctx.match || '').trim();
+    if (!/^\d+(?:\.\d{1,6})?$/.test(amount) || Number(amount) <= 0) return ctx.reply('Формат: /setpriceusdt 5.00');
+    await setSetting('price_usdt', amount); await ctx.reply(`Цена CryptoBot установлена: ${amount} USDT`);
   });
   bot.command('setchangelog', async ctx => {
     if (!isAdmin(ctx.from.id)) return ctx.reply('Нет доступа.');
@@ -156,7 +186,26 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     try { await adminUpload(ctx); } catch (e) { log('error', `APK upload: ${e.message}`); await ctx.reply(`Ошибка загрузки APK: ${esc(e.message)}`, { parse_mode: 'HTML' }); }
   });
   bot.callbackQuery('nav:home', async ctx => { await ctx.answerCallbackQuery(); await ctx.editMessageText(await homeText(), { parse_mode: 'HTML', reply_markup: homeKeyboard() }).catch(() => ctx.reply('Магазин:', { reply_markup: homeKeyboard() })); });
-  bot.callbackQuery('store:buy', async ctx => { await ctx.answerCallbackQuery(); try { await sendInvoice(ctx); } catch (e) { log('error', `invoice: ${e.message}`); await ctx.reply('Не удалось создать счёт. Попробуй позже.'); } });
+  bot.callbackQuery('store:buy:stars', async ctx => { await ctx.answerCallbackQuery(); try { await sendStarsInvoice(ctx); } catch (e) { log('error', `Stars invoice: ${e.message}`); await ctx.reply('Не удалось создать счёт Stars. Попробуй позже.'); } });
+  bot.callbackQuery('store:buy:crypto', async ctx => { await ctx.answerCallbackQuery(); try { await sendCryptoInvoice(ctx); } catch (e) { log('error', `CryptoBot invoice: ${e.message}`); await ctx.reply('Не удалось создать счёт CryptoBot. Проверь настройки или попробуй позже.'); } });
+  bot.callbackQuery(/^store:checkcrypto:(\d+)$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    try {
+      if (!ENV.CRYPTOPAY_TOKEN) throw new Error('CRYPTOPAY_TOKEN is not configured');
+      const invoiceId = ctx.match[1];
+      const items = await getCryptoInvoices([invoiceId]);
+      const inv = items?.[0];
+      if (!inv) throw new Error('Invoice not found');
+      const parts = String(inv.payload || '').split(':');
+      if (parts.length !== 3 || parts[0] !== 'flipperorange' || Number(parts[1]) !== Number(ctx.from.id)) throw new Error('Invoice does not belong to this Telegram user');
+      const expected = String(await getSetting('price_usdt', ENV.APP_PRICE_USDT || '0'));
+      if (String(inv.asset || '').toUpperCase() !== 'USDT' || String(inv.amount) !== expected) throw new Error('Invoice amount or asset mismatch');
+      if (inv.status !== 'paid') return ctx.reply(`⏳ Статус счёта: ${esc(inv.status || 'active')}`);
+      const { error } = await supabase.from('purchases').insert({ telegram_id: Number(ctx.from.id), payment_method: 'cryptobot', payment_reference: `cryptobot:${invoiceId}`, amount_paid: Number(inv.amount), currency: 'USDT', status: 'paid' });
+      if (error && error.code !== '23505') throw error;
+      await ctx.reply('💎 <b>Оплата CryptoBot подтверждена!</b> Покупка привязана к твоему Telegram-аккаунту.', { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('📦 Получить APK', 'store:download') });
+    } catch (e) { log('error', `CryptoBot verification: ${e.message}`); await ctx.reply('Не удалось подтвердить оплату. Если платёж уже прошёл, не оплачивай повторно — обратись в поддержку.'); }
+  });
   bot.callbackQuery('store:download', async ctx => { await ctx.answerCallbackQuery(); try { await sendOwnedDownload(ctx); } catch (e) { log('error', `download: ${e.message}`); await ctx.reply('Не удалось получить ссылку. Обратись в поддержку.'); } });
   bot.callbackQuery('store:update', async ctx => { await ctx.answerCallbackQuery(); try { await sendOwnedDownload(ctx, '🔄 Последняя версия FLIPPER ORANGE'); const v = await getCurrentVersion(); if (v?.release_notes) await ctx.reply(`Что нового в ${esc(v.version_name)}:\n${esc(v.release_notes)}`, { parse_mode: 'HTML' }); } catch (e) { log('error', `update: ${e.message}`); await ctx.reply('Не удалось проверить обновление.'); } });
   bot.callbackQuery('store:about', async ctx => { await ctx.answerCallbackQuery(); await ctx.reply('🟠 FLIPPER ORANGE — независимое Android-приложение. Набор функций зависит от возможностей конкретного смартфона; отдельные аппаратные режимы требуют совместимых внешних устройств. Подробный гайд и FAQ находятся внутри приложения.', { reply_markup: back() }); });
@@ -174,7 +223,7 @@ if (ENV.BOT_TOKEN && supabase && !missing.length) {
     try {
       const price = Number(await getSetting('price_stars', ENV.APP_PRICE_STARS || 0));
       if (parts.length !== 4 || parts[0] !== 'flipperorange' || Number(parts[1]) !== ctx.from.id || Number(parts[3]) !== Number(p.total_amount) || p.currency !== 'XTR' || Number(p.total_amount) <= 0 || !p.telegram_payment_charge_id) throw new Error('Payment validation failed');
-      const { error } = await supabase.from('purchases').insert({ telegram_id: Number(ctx.from.id), telegram_payment_charge_id: p.telegram_payment_charge_id, provider_payment_charge_id: p.provider_payment_charge_id || null, amount_stars: Number(p.total_amount), currency: 'XTR', status: 'paid' });
+      const { error } = await supabase.from('purchases').insert({ telegram_id: Number(ctx.from.id), payment_method: 'stars', payment_reference: `stars:${p.telegram_payment_charge_id}`, telegram_payment_charge_id: p.telegram_payment_charge_id, provider_payment_charge_id: p.provider_payment_charge_id || null, amount_paid: Number(p.total_amount), currency: 'XTR', status: 'paid' });
       if (error) {
         if (error.code !== '23505') throw error;
         const { data: existing, error: lookupError } = await supabase.from('purchases').select('telegram_id, amount_stars, currency').eq('telegram_payment_charge_id', p.telegram_payment_charge_id).maybeSingle();
